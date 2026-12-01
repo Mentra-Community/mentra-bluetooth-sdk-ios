@@ -174,11 +174,19 @@ final class PendingResponse<T> {
     private var timeoutMs: Int?
     private var result: Result<T, Error>?
     private var completed = false
+    /// Waits out a timeout; throws once its task is cancelled, as Task.sleep does.
+    private let sleep: @MainActor (UInt64) async throws -> Void
 
-    init(operation: String, telemetryOperation: String? = nil, onTimeout: ((String) -> Void)? = nil) {
+    init(
+        operation: String,
+        telemetryOperation: String? = nil,
+        onTimeout: ((String) -> Void)? = nil,
+        sleep: @escaping @MainActor (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) }
+    ) {
         self.operation = operation
         self.telemetryOperation = telemetryOperation ?? operation
         self.onTimeout = onTimeout
+        self.sleep = sleep
     }
 
     var isCompleted: Bool { completed }
@@ -210,9 +218,10 @@ final class PendingResponse<T> {
     private func armTimeout() {
         timeoutTask?.cancel()
         guard let timeoutMs else { return }
+        let sleep = sleep
         timeoutTask = Task { @MainActor [weak self] in
             do {
-                try await Task.sleep(nanoseconds: UInt64(timeoutMs) * 1_000_000)
+                try await sleep(UInt64(timeoutMs) * 1_000_000)
             } catch {
                 return
             }
@@ -1655,15 +1664,12 @@ public final class MentraBluetoothSDK {
         let manifestUrl = try resolveOtaVersionUrl(status: status)
         let manifest = try await OtaManifestChecker.fetch(manifestUrl)
         let otaStatus = try await waitForOtaManifestStatus(status, manifest: manifest)
-        if try OtaManifestChecker.hasUpdate(
+        return try OtaManifestChecker.hasUpdate(
             currentBuildNumber: otaStatus.buildNumber,
             currentMtkVersion: otaStatus.mtkFirmwareVersion,
             currentBesVersion: otaStatus.besFirmwareVersion,
             manifest: manifest
-        ) {
-            return true
-        }
-        return await OtaManifestChecker.hasMtkDowngrade(manifest: manifest, currentVersion: otaStatus.mtkFirmwareVersion)
+        )
     }
 
     /// Return bundled release changelogs crossed between two coordinated product versions, newest first.
