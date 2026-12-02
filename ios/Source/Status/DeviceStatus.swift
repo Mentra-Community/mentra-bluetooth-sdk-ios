@@ -231,12 +231,6 @@ struct GlassesStatus: CustomStringConvertible {
         intValue(values["hotspotOtaVersion"]) ?? 0
     }
 
-    /// Deferred photos (`capturePhoto`): the glasses' version, 0 without. Nil until the glasses'
-    /// service app has said, in this connection's version_info.
-    var deferredPhotosVersion: Int? {
-        intValue(values["deferredPhotosVersion"])
-    }
-
     var bluetoothName: String {
         stringValue(values, "bluetoothName") ?? ""
     }
@@ -287,10 +281,6 @@ struct GlassesStatus: CustomStringConvertible {
 
     var caseRemoved: Bool {
         boolValue(values, "caseRemoved") ?? true
-    }
-
-    var heat: GlassesHeat {
-        (values["heat"] as? String).flatMap(GlassesHeat.init(rawValue:)) ?? .ok
     }
 
     var headUp: Bool {
@@ -353,7 +343,6 @@ struct GlassesStatus: CustomStringConvertible {
         dictionary.removeValue(forKey: "hotspotSsid")
         dictionary.removeValue(forKey: "hotspotPassword")
         dictionary.removeValue(forKey: "hotspotGatewayIp")
-        dictionary.removeValue(forKey: "hotspotFrequency")
         return dictionary
     }
 
@@ -391,8 +380,6 @@ struct GlassesStatus: CustomStringConvertible {
             dictionary.removeValue(forKey: "hotspotSsid")
             dictionary.removeValue(forKey: "hotspotPassword")
             dictionary.removeValue(forKey: "hotspotGatewayIp")
-            dictionary.removeValue(forKey: "hotspotFrequency")
-        dictionary.removeValue(forKey: "hotspotFrequency")
         }
         return dictionary
     }
@@ -794,10 +781,6 @@ struct GlassesStatusUpdate: CustomStringConvertible {
 
     var hotspotOtaVersion: Int? {
         optionalIntValue(values, "hotspotOtaVersion")
-    }
-
-    var deferredPhotosVersion: Int? {
-        optionalIntValue(values, "deferredPhotosVersion")
     }
 
     var bluetoothName: String? {

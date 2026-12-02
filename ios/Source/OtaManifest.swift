@@ -23,11 +23,9 @@ struct OtaManifestApp: Decodable {
 
 struct MtkPatch: Decodable {
     let startFirmware: String
-    let endFirmware: String?
 
     enum CodingKeys: String, CodingKey {
         case startFirmware = "start_firmware"
-        case endFirmware = "end_firmware"
     }
 }
 
@@ -37,9 +35,24 @@ struct BesFirmware: Decodable {
 
 struct MtkFullOta: Decodable {
     let endFirmware: String?
+    let hasStartFirmware: Bool
+    let url: String?
+    let sha256: String?
+    let size: Int64?
 
     enum CodingKeys: String, CodingKey {
         case endFirmware = "end_firmware"
+        case startFirmware = "start_firmware"
+        case url, sha256, size
+    }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        hasStartFirmware = fields.contains(.startFirmware)
+        endFirmware = try fields.decodeIfPresent(String.self, forKey: .endFirmware)
+        url = try fields.decodeIfPresent(String.self, forKey: .url)
+        sha256 = try fields.decodeIfPresent(String.self, forKey: .sha256)
+        size = try fields.decodeIfPresent(Int64.self, forKey: .size)
     }
 }
 
@@ -101,10 +114,20 @@ enum OtaManifestChecker {
         currentBuildNumber: String,
         currentMtkVersion: String,
         currentBesVersion: String,
-        manifest: OtaManifest
+        manifest: OtaManifest,
+        // Mentra 3.0 is the oldest downgrade-safe target, matching Engine, ASG, and recovery.
+        // Coordinated releases guarantee higher supported ASG builds can downgrade; no source gate is needed.
+        // The shipped floor may increase, never decrease, and must stay aligned across all checkers.
+        // See asg_client/docs/mentra-live-spec.md#ota-and-updates.
+        // An explicit non-positive override still disables downgrades.
+        downgradeFloorVersionCode: Int = 51518114
     ) throws -> Bool {
-        try hasApkUpdate(currentBuildNumber: currentBuildNumber, manifest: manifest) ||
-            hasMtkUpdate(manifest, currentVersion: currentMtkVersion) ||
+        try hasApkUpdate(
+            currentBuildNumber: currentBuildNumber,
+            manifest: manifest,
+            downgradeFloorVersionCode: downgradeFloorVersionCode
+        ) ||
+            hasMtkUpdate(patches: manifest.mtkPatches, full: manifest.mtkFullOta, currentVersion: currentMtkVersion) ||
             hasBesUpdate(besFirmware: manifest.besFirmware, currentVersion: currentBesVersion)
     }
 
@@ -128,7 +151,8 @@ enum OtaManifestChecker {
 
     private static func hasApkUpdate(
         currentBuildNumber: String,
-        manifest: OtaManifest
+        manifest: OtaManifest,
+        downgradeFloorVersionCode: Int
     ) throws -> Bool {
         guard let currentVersion = Int(currentBuildNumber) else {
             throw BluetoothSdkError(
@@ -160,32 +184,41 @@ enum OtaManifestChecker {
             }
             return false
         }
-        // Exact match: already on the pin, no update.
-        return serverVersion != currentVersion
-    }
-
-    private static func normalizeMtk(_ value: String) -> String {
-        value.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "_").last ?? ""
-    }
-
-    /// The MTK this manifest pins: its full OTA's version, or else the one version its patches all end at.
-    static func mtkTarget(_ manifest: OtaManifest) -> String? {
-        if let end = manifest.mtkFullOta?.endFirmware { return normalizeMtk(end) }
-        var target: String?
-        for patch in manifest.mtkPatches ?? [] {
-            let end = normalizeMtk(patch.endFirmware ?? "")
-            if let target, target != end { return nil }
-            target = end
+        if serverVersion > currentVersion {
+            return true
         }
-        return target
+        // Exact match: already on the pin, no update.
+        if serverVersion == currentVersion {
+            return false
+        }
+        // Downgrade: only actionable at/above the enabled floor; a non-positive floor disables
+        // downgrades (fail closed, matching ASG and the engine).
+        return downgradeFloorVersionCode > 0 && serverVersion >= downgradeFloorVersionCode
     }
 
-    /// Whether the glasses would install the manifest's MTK: it differs from theirs, in either
-    /// direction. They take the patch from theirs, or else the full OTA, which installs over any build.
-    private static func hasMtkUpdate(_ manifest: OtaManifest, currentVersion: String) -> Bool {
-        let current = normalizeMtk(currentVersion)
-        guard let target = mtkTarget(manifest) else { return false }
-        return current != target && current.range(of: "^[0-9]{8}(\\.[0-9]{1,9})?$", options: .regularExpression) != nil
+    private static func hasMtkUpdate(patches: [MtkPatch]?, full: MtkFullOta?, currentVersion: String) -> Bool {
+        func normalize(_ value: String) -> String {
+            value.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "_").last ?? ""
+        }
+        let current = normalize(currentVersion)
+        guard !current.isEmpty else { return false }
+        if (patches ?? []).contains(where: { normalize($0.startFirmware) == current }) { return true }
+        guard let full, let endFirmware = full.endFirmware else { return false }
+        let target = normalize(endFirmware)
+        let pattern = "^[0-9]{8}(\\.[0-9]{1,9})?$"
+        guard current.range(of: pattern, options: .regularExpression) != nil,
+              target.range(of: pattern, options: .regularExpression) != nil,
+              !full.hasStartFirmware,
+              let url = full.url, url.range(of: "^https?://[^/\\s]+/.*$", options: .regularExpression) != nil,
+              let hash = full.sha256, hash.range(of: "^[a-fA-F0-9]{64}$", options: .regularExpression) != nil,
+              let size = full.size, size > 0, size <= 1024 * 1024 * 1024
+        else { return false }
+        let currentParts = current.split(separator: ".").compactMap { Int64($0) }
+        let targetParts = target.split(separator: ".").compactMap { Int64($0) }
+        let currentRevision = currentParts.count == 2 ? currentParts[1] : 0
+        let targetRevision = targetParts.count == 2 ? targetParts[1] : 0
+        return targetParts[0] > currentParts[0] ||
+            (targetParts[0] == currentParts[0] && targetRevision > currentRevision)
     }
 
     private static func hasBesUpdate(besFirmware: BesFirmware?, currentVersion: String) throws -> Bool {

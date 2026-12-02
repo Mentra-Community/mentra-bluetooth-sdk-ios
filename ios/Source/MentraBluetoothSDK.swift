@@ -133,7 +133,7 @@ private final class PendingVideoRecordingRequest {
 @MainActor
 private final class PendingVersionInfoRequest {
     let pending: PendingResponse<VersionInfoResult>
-    var accumulator: VersionInfoResponseAccumulator
+    let accumulator: VersionInfoResponseAccumulator
     let requestId: String
     let startedAt = ProcessInfo.processInfo.systemUptime
 
@@ -171,25 +171,14 @@ final class PendingResponse<T> {
     private let onTimeout: ((String) -> Void)?
     private var continuation: CheckedContinuation<T, Error>?
     private var timeoutTask: Task<Void, Never>?
-    private var timeoutMs: Int?
     private var result: Result<T, Error>?
     private var completed = false
-    /// Waits out a timeout; throws once its task is cancelled, as Task.sleep does.
-    private let sleep: @MainActor (UInt64) async throws -> Void
 
-    init(
-        operation: String,
-        telemetryOperation: String? = nil,
-        onTimeout: ((String) -> Void)? = nil,
-        sleep: @escaping @MainActor (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) }
-    ) {
+    init(operation: String, telemetryOperation: String? = nil, onTimeout: ((String) -> Void)? = nil) {
         self.operation = operation
         self.telemetryOperation = telemetryOperation ?? operation
         self.onTimeout = onTimeout
-        self.sleep = sleep
     }
-
-    var isCompleted: Bool { completed }
 
     func resolve(_ value: T) {
         guard !completed else { return }
@@ -209,33 +198,6 @@ final class PendingResponse<T> {
         continuation = nil
     }
 
-    /// Give the request its whole timeout again from now, for a request asked anew.
-    func restartTimeout() {
-        guard !completed, continuation != nil else { return }
-        armTimeout()
-    }
-
-    private func armTimeout() {
-        timeoutTask?.cancel()
-        guard let timeoutMs else { return }
-        let sleep = sleep
-        timeoutTask = Task { @MainActor [weak self] in
-            do {
-                try await sleep(UInt64(timeoutMs) * 1_000_000)
-            } catch {
-                return
-            }
-            guard let self, !self.completed else { return }
-            self.onTimeout?(self.telemetryOperation)
-            self.reject(
-                BluetoothSdkError(
-                    code: "request_timeout",
-                    message: "\(self.operation) timed out waiting for glasses response."
-                )
-            )
-        }
-    }
-
     func wait(timeoutMs: Int? = 15000) async throws -> T {
         if Task.isCancelled {
             throw BluetoothSdkError(code: "request_cancelled", message: "\(operation) was cancelled.")
@@ -246,8 +208,23 @@ final class PendingResponse<T> {
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 self.continuation = continuation
-                self.timeoutMs = timeoutMs
-                armTimeout()
+                if let timeoutMs {
+                    timeoutTask = Task { @MainActor [weak self] in
+                        do {
+                            try await Task.sleep(nanoseconds: UInt64(timeoutMs) * 1_000_000)
+                        } catch {
+                            return
+                        }
+                        guard let self, !self.completed else { return }
+                        self.onTimeout?(self.telemetryOperation)
+                        self.reject(
+                            BluetoothSdkError(
+                                code: "request_timeout",
+                                message: "\(self.operation) timed out waiting for glasses response."
+                            )
+                        )
+                    }
+                }
             }
         } onCancel: {
             Task { @MainActor [weak self] in
@@ -275,6 +252,15 @@ public final class MentraBluetoothSDK {
     /// A photo response is terminal only after capture, encoding, transport, and upload.
     /// Max-quality BLE fallback can legitimately exceed the generic command deadline.
     private static let photoRequestTimeoutMs = 30000
+    // Mirrors AsgConstants.PHOTO_THUMBNAIL_REQUEST_TIMEOUT_MS and the Android facade.
+    // Reserve capture, preview ACK/retries, full delivery, then terminal-event transit.
+    private static let photoCaptureTimeoutMs = 45000
+    private static let photoThumbnailTimeoutSeconds = 30
+    private static let photoDeliveryTimeoutMs = 30000
+    private static let photoResponseMarginMs = 5000
+    private static let photoThumbnailRequestTimeoutMs =
+        photoCaptureTimeoutMs + photoThumbnailTimeoutSeconds * 1000
+            + photoDeliveryTimeoutMs + photoResponseMarginMs
     private static let otaBesVersionWaitMs = 5000
     private static let otaMtkVersionWaitMs = 2000
     private static let otaVersionPollMs = 100
@@ -322,7 +308,6 @@ public final class MentraBluetoothSDK {
     /// instead of throwing `request_in_flight` and refusing the next join.
     private var hotspotTail: Task<HotspotStatusEvent, Error>?
     private var pendingVersionInfo: PendingVersionInfoRequest?
-    private var versionInfoTask: Task<VersionInfoResult, Error>?
     private let besCrashReports = BesCrashReportWaiters()
     private static let besCrashReportedTimeoutMs = 10000
     private let wifiSessionCapabilities = WifiSessionCapabilities()
@@ -786,7 +771,7 @@ public final class MentraBluetoothSDK {
         DeviceStore.shared.apply(ObservableStore.bluetoothCategory, "auto_power_off_enabled", enabled)
     }
 
-    @available(*, deprecated, message: "Sticky action-button photo presets are deprecated. Prefer per-request uploadPhoto(...) options (e.g. mode .text for text sensor size/crop, or explicit per-shot fields). This method still works but will be removed in a future release.")
+    @available(*, deprecated, message: "Sticky action-button photo presets are deprecated. Prefer per-request requestPhoto(...) options (e.g. mode .text for text sensor size/crop, or explicit per-shot fields). This method still works but will be removed in a future release.")
     public func setPhotoCaptureDefaults(_ settings: PhotoCaptureDefaults) async throws -> SettingsAckEvent {
         try await performSettingsCommand(
             setting: "button_photo",
@@ -1226,13 +1211,11 @@ public final class MentraBluetoothSDK {
         DeviceManager.shared.setSystemTime(timestampMs)
     }
 
-    /// A photo sent to `webhookUrl`: uploaded by the glasses over their own Wi-Fi, or relayed by the
-    /// phone over Bluetooth. A photo kept on the phone is `takePhoto`.
-    public func uploadPhoto(_ request: PhotoRequest) async throws -> PhotoResponseEvent {
+    public func requestPhoto(_ request: PhotoRequest) async throws -> PhotoResponseEvent {
         let routedRequest = nonBlankRequestId(request.requestId).map { request.withRequestId($0) }
             ?? request.withRequestId(generatedCameraRequestId("photo"))
         Bridge.log(
-            "NATIVE: PHOTO PIPELINE [3b/6] MentraBluetoothSdk.uploadPhoto requestId=\(routedRequest.requestId)"
+            "NATIVE: PHOTO PIPELINE [3b/6] MentraBluetoothSdk.requestPhoto requestId=\(routedRequest.requestId)"
         )
         let pending = PendingResponse<PhotoResponseEvent>(operation: "photo request \(routedRequest.requestId)", telemetryOperation: "photo request", onTimeout: requestTimeoutReporter)
         pendingPhotoRequests[routedRequest.requestId] = pending
@@ -1253,8 +1236,10 @@ public final class MentraBluetoothSDK {
                     )
                 }
             }) {
-                DeviceManager.shared.uploadPhoto(routedRequest)
-                return try await pending.wait(timeoutMs: MentraBluetoothSDK.photoRequestTimeoutMs)
+                DeviceManager.shared.requestPhoto(routedRequest)
+                return try await pending.wait(timeoutMs: routedRequest.presendThumbnail
+                    ? MentraBluetoothSDK.photoThumbnailRequestTimeoutMs
+                    : MentraBluetoothSDK.photoRequestTimeoutMs)
             }
             pendingPhotoRequests.removeValue(forKey: routedRequest.requestId)
             return event
@@ -1262,62 +1247,6 @@ public final class MentraBluetoothSDK {
             pendingPhotoRequests.removeValue(forKey: routedRequest.requestId)
             throw error
         }
-    }
-
-    private var photoCaptures: [String: PhotoCapture] = [:]
-
-    // The service app answers glasses_ready's request_version within a second or two.
-    private static let capabilitiesWaitSeconds = 10.0
-
-    /// The glasses' deferred-photos version, which decides how a photo comes back. It is unknown from
-    /// connection until the service app's version_info arrives: wait for it, since reading "unknown"
-    /// as "none" sends the photo the wrong way.
-    private func deferredPhotosVersion() async throws -> Int {
-        let deadline = Date().addingTimeInterval(Self.capabilitiesWaitSeconds)
-        while glassesStatus.deferredPhotosVersion == nil, Date() < deadline {
-            try await Task.sleep(nanoseconds: 100_000_000)
-        }
-        if let version = glassesStatus.deferredPhotosVersion { return version }
-        throw BluetoothSdkError(
-            code: "glasses_not_ready",
-            message: "The glasses haven't said what they support yet: check they're connected and try again."
-        )
-    }
-
-    /// A photo kept on the phone, whole, with no preview: `capturePhoto`, its `photo()`, then its release.
-    public func takePhoto(_ request: PhotoRequest) async throws -> PhotoResponseEvent {
-        let capture = try await capturePhoto(request.withPreview(false))
-        defer { capture.release() }
-        return try await capture.photo()
-    }
-
-    /// Take a photo that is kept on the phone, in stages: see `PhotoCapture`. Any number can be in
-    /// flight: the glasses refuse a capture only while another one is being taken (`CAMERA_BUSY`),
-    /// unless it asks to wait (`PhotoRequest.queue`).
-    public func capturePhoto(_ request: PhotoRequest) async throws -> PhotoCapture {
-        let routed = nonBlankRequestId(request.requestId).map { request.withRequestId($0) }
-            ?? request.withRequestId(generatedCameraRequestId("photo"))
-        // The glasses keep a photo 30 minutes; nothing arrives for an older capture.
-        let cutoff = Date().addingTimeInterval(-30 * 60)
-        photoCaptures = photoCaptures.filter { !$0.value.done && $0.value.createdAt > cutoff }
-        let deferred = try await deferredPhotosVersion() >= PhotoCapture.deferredPhotosVersion
-        let capture = PhotoCapture(
-            request: routed,
-            deferred: deferred,
-            glasses: PhotoCapture.Glasses(
-                fetch: { request, preview in try? DeviceManager.shared.fetchPhoto(request, preview: preview) },
-                release: { requestId in try? DeviceManager.shared.releasePhotos(requestIds: [requestId]) },
-                forget: { [weak self] requestId in self?.photoCaptures.removeValue(forKey: requestId) }
-            )
-        )
-        photoCaptures[routed.requestId] = capture
-        do {
-            try DeviceManager.shared.capturePhoto(routed, deferred: deferred)
-        } catch {
-            photoCaptures.removeValue(forKey: routed.requestId)
-            throw error
-        }
-        return capture
     }
 
     public func warmUpCamera(
@@ -1597,25 +1526,13 @@ public final class MentraBluetoothSDK {
     }
 
     public func requestVersionInfo() async throws -> VersionInfoResult {
-        // The glasses answer one version request at a time, and every caller wants the same
-        // fresh report: join the request in flight rather than refuse it.
-        if let inFlight = versionInfoTask {
-            return try await inFlight.value
+        if let request = pendingVersionInfo {
+            logVersionInfoRequest(request, stage: "refused", extra: ["code": "request_in_flight"])
+            throw BluetoothSdkError(
+                code: "request_in_flight",
+                message: "A version info request is already waiting for a glasses response."
+            )
         }
-        let task = Task { @MainActor () async throws -> VersionInfoResult in
-            defer { self.versionInfoTask = nil }
-            return try await self.sendVersionInfoRequest()
-        }
-        versionInfoTask = task
-        // The caller that started the request can still cancel it.
-        return try await withTaskCancellationHandler {
-            try await task.value
-        } onCancel: {
-            task.cancel()
-        }
-    }
-
-    private func sendVersionInfoRequest() async throws -> VersionInfoResult {
         let requestId = UUID().uuidString
         let pending = PendingResponse<VersionInfoResult>(operation: "version info request", onTimeout: requestTimeoutReporter)
         let request = PendingVersionInfoRequest(pending: pending, requestId: requestId)
@@ -2688,17 +2605,6 @@ public final class MentraBluetoothSDK {
         activeSession.onComplete(activeSession.latestResults)
     }
 
-    /// A glasses process that restarted never saw the pending version request, so its answer
-    /// can never come. Ask the new process under the same id, and give it the whole timeout:
-    /// the old process may have used most of it before restarting.
-    private func askRestartedGlassesForPendingVersionInfo() {
-        guard let request = pendingVersionInfo else { return }
-        request.accumulator = VersionInfoResponseAccumulator(expectedRequestId: request.requestId)
-        request.pending.restartTimeout()
-        logVersionInfoRequest(request, stage: "asked-restarted-glasses")
-        DeviceManager.shared.requestVersionInfo(requestId: request.requestId)
-    }
-
     private func handleVersionInfoForRequest(_ data: [String: Any]) {
         guard let request = pendingVersionInfo else { return }
         let outcome = request.accumulator.accept(data)
@@ -2809,7 +2715,6 @@ public final class MentraBluetoothSDK {
                 sessionId: data["sid"] as? String ?? "",
                 code: "wifi_session_changed"
             )
-            askRestartedGlassesForPendingVersionInfo()
             delegate?.mentraBluetoothSDK(self, didReceive: .raw(name: eventName, values: data))
         case "wifi_scan_result":
             let networks = (data["networks"] as? [[String: Any]])?.map(WifiScanResult.init(values:)) ?? []
@@ -2841,7 +2746,6 @@ public final class MentraBluetoothSDK {
         case "photo_response":
             let event = PhotoResponseEvent(values: data)
             handlePhotoResponseForRequests(event)
-            photoCaptures[event.requestId]?.onResponse(event)
             if case let .error(requestId, errorCode, _, _) = event.response,
                requestId == BluetoothSdkUsageTracker.localPhotoRequestId
             {
@@ -2849,19 +2753,7 @@ public final class MentraBluetoothSDK {
             }
             delegate?.mentraBluetoothSDK(self, didReceive: .photoResponse(event))
         case "photo_status":
-            let event = PhotoStatusEvent(values: data)
-            photoCaptures[event.requestId]?.onStatus(event)
-            delegate?.mentraBluetoothSDK(self, didReceive: .photoStatus(event))
-        case "photo_preview":
-            photoCaptures[data["requestId"] as? String ?? ""]?.onPreview(
-                PhotoPreview(
-                    url: data["url"] as? String ?? "",
-                    width: (data["width"] as? NSNumber)?.intValue,
-                    height: (data["height"] as? NSNumber)?.intValue
-                )
-            )
-        case "glasses_ready":
-            photoCaptures.values.forEach { $0.resume() }
+            delegate?.mentraBluetoothSDK(self, didReceive: .photoStatus(PhotoStatusEvent(values: data)))
         case "camera_status":
             let event = CameraStatusEvent(values: data)
             handleCameraStatusForRequests(event)
@@ -2890,8 +2782,9 @@ public final class MentraBluetoothSDK {
             handleStreamStatusForRequests(event)
             recordStreamStatus(event)
             delegate?.mentraBluetoothSDK(self, didReceive: .streamStatus(event))
-        case "message_delivery_failed":
-            delegate?.mentraBluetoothSDK(self, didReceive: .messageDeliveryFailed(MessageDeliveryFailedEvent(values: data)))
+        case "keep_alive_ack":
+            let event = KeepAliveAckEvent(values: data)
+            delegate?.mentraBluetoothSDK(self, didReceive: .keepAliveAck(event))
         case "ota_start_ack":
             var values = data
             values["type"] = "ota_start_ack"

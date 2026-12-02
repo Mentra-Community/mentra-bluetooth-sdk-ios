@@ -10,13 +10,7 @@ func nonBlankRequestId(_ requestId: String?) -> String? {
     return trimmed.isEmpty ? nil : trimmed
 }
 
-/// A photo's size. `auto` is a size for the link the photo is sent over, which the glasses decide
-/// when they send it: 1280x960 over Bluetooth (the largest that arrives in about 2 seconds),
-/// 2560x1920 (5 MP) over the glasses Wi-Fi link. The others: `low` is 640x480, `medium` 1280x960, `high` 2560x1920
-/// and `max` the full sensor, 4032x3024, except that over Bluetooth `high` arrives at 1600x1200 and
-/// `max` at 1920x1440. Glasses from before `auto` take it as `medium`.
 public enum PhotoSize: String {
-    case auto
     case low
     case medium
     case high
@@ -257,21 +251,8 @@ public struct CameraFovResult: CustomStringConvertible {
     }
 }
 
-/// A photo's preview: the glasses' at most 500 px JPEG, as a `data:image/jpeg;base64,` URL.
-public struct PhotoPreview {
-    public let url: String
-    public let width: Int?
-    public let height: Int?
-
-    public var values: [String: Any] {
-        var values: [String: Any] = ["url": url]
-        if let width { values["width"] = width }
-        if let height { values["height"] = height }
-        return values
-    }
-}
-
 public struct PhotoRequest {
+    public let presendThumbnail: Bool
     public let requestId: String
     public let size: PhotoSize
     public let mode: PhotoMode
@@ -293,15 +274,10 @@ public struct PhotoRequest {
     public let zsl: Bool?
     public let ispDigitalGain: Int?
     public let ispAnalogGain: String?
-    /// `capturePhoto` only: the glasses send a small preview after the capture (`PhotoCapture.preview()`).
-    public let preview: Bool
-    /// `capturePhoto` only: wait in the glasses camera's queue while another photo is being taken,
-    /// instead of being refused (`CAMERA_BUSY`); up to 10 wait. For back-to-back photos, not presses.
-    public let queue: Bool
 
     public init(
         requestId: String? = nil,
-        size: PhotoSize = .auto,
+        size: PhotoSize,
         webhookUrl: String? = nil,
         authToken: String? = nil,
         compress: PhotoCompression = .none,
@@ -319,8 +295,7 @@ public struct PhotoRequest {
         ispAnalogGain: String? = nil,
         mode: PhotoMode = .photo,
         transferMethod: String = "auto",
-        preview: Bool = false,
-        queue: Bool = false
+        presendThumbnail: Bool = false
     ) {
         self.requestId = nonBlankRequestId(requestId) ?? generatedCameraRequestId("photo")
         self.size = size
@@ -341,12 +316,11 @@ public struct PhotoRequest {
         self.ispAnalogGain = ispAnalogGain
         self.mode = mode
         self.transferMethod = transferMethod
-        self.preview = preview
-        self.queue = queue
+        self.presendThumbnail = presendThumbnail
     }
 
     public static func from(params: [String: Any]) throws -> PhotoRequest {
-        let sizeRaw = params["size"] as? String ?? PhotoSize.auto.rawValue
+        let sizeRaw = params["size"] as? String ?? "medium"
         let compress = try PhotoCompression.parse(params["compress"])
         let transferMethod: String
         if let rawValue = params["transferMethod"] {
@@ -426,8 +400,7 @@ public struct PhotoRequest {
             ispAnalogGain: params["ispAnalogGain"] as? String,
             mode: PhotoMode(normalizedRawValue: params["mode"] as? String),
             transferMethod: transferMethod,
-            preview: params["preview"] as? Bool ?? false,
-            queue: params["queue"] as? Bool ?? false
+            presendThumbnail: params["presend_thumbnail"] as? Bool ?? false
         )
     }
 
@@ -459,24 +432,6 @@ public struct PhotoRequest {
     }
 
     func withRequestId(_ requestId: String) -> PhotoRequest {
-        copy(requestId: requestId, exposureTimeNs: exposureTimeNs, iso: iso)
-    }
-
-    /// The same request with or without a preview.
-    func withPreview(_ preview: Bool) -> PhotoRequest {
-        copy(requestId: requestId, exposureTimeNs: exposureTimeNs, iso: iso, preview: preview)
-    }
-
-    /// The request as the glasses get it: a manual exposure must be finite and positive, and a
-    /// manual ISO only applies with one. Every other field is kept.
-    func routedForCapture() -> PhotoRequest {
-        let manualExposureNs = exposureTimeNs.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
-        let manualIso = manualExposureNs != nil ? iso.flatMap { $0 > 0 ? $0 : nil } : nil
-        return copy(requestId: requestId, exposureTimeNs: manualExposureNs, iso: manualIso)
-    }
-
-    /// The one place a request is copied field by field, so a new field can't be dropped on the way.
-    private func copy(requestId: String, exposureTimeNs: Double?, iso: Int?, preview: Bool? = nil) -> PhotoRequest {
         PhotoRequest(
             requestId: requestId,
             size: size,
@@ -497,8 +452,7 @@ public struct PhotoRequest {
             ispAnalogGain: ispAnalogGain,
             mode: mode,
             transferMethod: transferMethod,
-            preview: preview ?? self.preview,
-            queue: queue
+            presendThumbnail: presendThumbnail
         )
     }
 }
@@ -767,12 +721,9 @@ public enum PhotoResponse: CustomStringConvertible, Equatable {
 
 public struct PhotoResponseEvent: CustomStringConvertible {
     public let response: PhotoResponse
-    /// A full photo kept on the phone (`PhotoCapture.photo()`): its small copy, made on the phone.
-    public var thumbnail: PhotoThumbnail?
 
-    public init(response: PhotoResponse, thumbnail: PhotoThumbnail? = nil) {
+    public init(response: PhotoResponse) {
         self.response = response
-        self.thumbnail = thumbnail
     }
 
     public init(values: [String: Any]) {
@@ -786,7 +737,6 @@ public struct PhotoResponseEvent: CustomStringConvertible {
     public var values: [String: Any] {
         var values = response.values
         values["type"] = "photo_response"
-        if let thumbnail { values["thumbnail"] = thumbnail.values }
         return values
     }
 

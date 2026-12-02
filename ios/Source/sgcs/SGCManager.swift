@@ -66,11 +66,12 @@ protocol SGCManager {
 
     // MARK: - Camera & Media
 
-    func uploadPhoto(_ request: PhotoRequest)
+    func requestPhoto(_ request: PhotoRequest)
     func startStream(_ message: [String: Any])
     func stopStream()
     /// Re-advertise glasses-owned stream control after the phone SDK remounts.
     func replayStreamControlReady()
+    func sendStreamKeepAlive(_ message: [String: Any])
     func startVideoRecording(requestId: String, save: Bool, sound: Bool)
     func queryVideoRecordingStatus(requestId: String)
     /// Start video recording with optional per-recording resolution/fps. A width,
@@ -608,9 +609,5 @@ extension SGCManager {
 
     var hotspotGatewayIp: String {
         DeviceStore.shared.get("glasses", "hotspotGatewayIp") as? String ?? ""
-    }
-
-    var hotspotFrequency: Int {
-        DeviceStore.shared.get("glasses", "hotspotFrequency") as? Int ?? 0
     }
 }

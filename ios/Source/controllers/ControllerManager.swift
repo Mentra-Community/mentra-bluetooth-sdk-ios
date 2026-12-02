@@ -18,9 +18,10 @@ protocol ControllerManager {
 
     // MARK: - Camera & Media
 
-    func uploadPhoto(_ request: PhotoRequest)
+    func requestPhoto(_ request: PhotoRequest)
     func startStream(_ message: [String: Any])
     func stopStream()
+    func sendStreamKeepAlive(_ message: [String: Any])
     func startVideoRecording(requestId: String, save: Bool, sound: Bool)
     func stopVideoRecording(requestId: String)
 

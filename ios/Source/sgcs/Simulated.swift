@@ -81,8 +81,8 @@ class Simulated: SGCManager {
 
     // MARK: - Camera & Media
 
-    func uploadPhoto(_ request: PhotoRequest) {
-        Bridge.log("uploadPhoto save=\(request.save) sound=\(request.sound)")
+    func requestPhoto(_ request: PhotoRequest) {
+        Bridge.log("requestPhoto save=\(request.save) sound=\(request.sound)")
     }
 
     func startStream(_: [String: Any]) {
@@ -91,6 +91,10 @@ class Simulated: SGCManager {
 
     func stopStream() {
         Bridge.log("stopStream")
+    }
+
+    func sendStreamKeepAlive(_: [String: Any]) {
+        Bridge.log("sendStreamKeepAlive")
     }
 
     func startVideoRecording(requestId _: String, save _: Bool, sound _: Bool) {
