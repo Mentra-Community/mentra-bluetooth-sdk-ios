@@ -833,10 +833,30 @@ extension MentraLive: CBCentralManagerDelegate {
             return
         }
 
-        // Check for compatible device names
-        if name == "Xy_A" || name.hasPrefix("XyBLE_") || name.hasPrefix("MENTRA_LIVE_BLE")
-            || name.hasPrefix("MENTRA_LIVE_BT") || name.lowercased().hasPrefix("mentra_live")
-        {
+        // Manufacturer data decides the product. A name-only packet is incomplete: the model ID
+        // is in the scan response and may arrive on the next callback.
+        let discovery = MentraDiscovery.classify(
+            name: name,
+            manufacturerData: advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data
+        )
+        switch discovery.kind {
+        case .incomplete, .malformed:
+            return
+        case .unsupported:
+            pairFlow("discover", "name=\(name) unsupported-model-id=\(discovery.modelId ?? -1)")
+            Bridge.sendDiscoveredDevice(
+                DeviceTypes.UNSUPPORTED,
+                name,
+                deviceAddress: peripheral.identifier.uuidString,
+                rssi: rssi?.intValue,
+                pairingMode: false
+            )
+            return
+        case .supported, .legacy:
+            break
+        }
+
+        if discovery.kind == .supported || discovery.kind == .legacy {
             let savedDeviceName = UserDefaults.standard.string(forKey: PREFS_DEVICE_NAME)
             let isReconnectTarget = savedDeviceName.map {
                 ConnectedDeviceMatcher.sameSavedName(.mentraLive, saved: $0, advertised: name)
@@ -853,7 +873,9 @@ extension MentraLive: CBCentralManagerDelegate {
                 return
             }
 
-            let glassType = name == "Xy_A" ? "Standard" : "Mentra Live"
+            guard let model = discovery.model else { return }
+            discoveredModels[name] = model
+            let glassType = name == "Xy_A" ? "Standard" : model
             let trailer = parseSecurePairingTrailer(advertisementData)
             // A packet without the trailer from a peripheral that just showed it is a partial
             // advertisement, not legacy firmware. Do not publish it: the scan list would show a
@@ -2005,6 +2027,28 @@ class MentraLive: NSObject, SGCManager {
     /// connected / scan replay) must not drop these flags: omitting them makes a
     /// secure idle unit look like pairable legacy firmware.
     private var discoveredAdvPairing = [String: CachedAdvPairing]()
+    /// Mentra Live or Mentra Live 2 for each name this scan saw, from the advertisement's model ID.
+    private var discoveredModels = [String: String]()
+
+    /// Bonded-device and reconnect recovery, when no advertisement is available. Nil is not Mentra Live.
+    nonisolated static func modelForName(_ name: String?) -> String? {
+        MentraDiscovery.knownNameModel(name)
+    }
+
+    /// Model ID wins over the name. A nil ID is the no-advertisement recovery in `modelForName`,
+    /// not a scan-response packet: scan classification is `MentraDiscovery`.
+    nonisolated static func modelForAdvertisement(modelId: Int?, name: String?) -> String? {
+        guard let modelId else { return modelForName(name) }
+        switch modelId {
+        case MentraLivePairingAdvertisement.modelIdLive: return DeviceTypes.LIVE
+        case MentraLivePairingAdvertisement.modelIdLive2: return DeviceTypes.LIVE_2
+        default: return nil
+        }
+    }
+
+    private func discoveredModelName(_ name: String) -> String? {
+        discoveredModels[name] ?? Self.modelForName(name)
+    }
 
     private struct CachedAdvPairing: Equatable {
         let pairingMode: Bool
@@ -2839,32 +2883,12 @@ class MentraLive: NSObject, SGCManager {
     // MARK: - Command Queue
 
     class PendingMessage {
-        init(
-            data: Data,
-            id: String,
-            retries: Int,
-            trace: BleWriteTrace? = nil,
-            wireEpoch: Int? = nil,
-            onDequeued: (() -> Void)? = nil
-        ) {
+        init(data: Data, id: String, retries: Int, trace: BleWriteTrace? = nil, wireEpoch: Int? = nil) {
             self.data = data
             self.id = id
             self.retries = retries
             self.trace = trace
             self.wireEpoch = wireEpoch
-            self.onDequeued = onDequeued
-        }
-
-        /// Runs once when this write leaves the queue: written, or dropped with its session or
-        /// epoch. A command waiting for a reply starts its timer here, so time spent queued
-        /// behind other paced writes doesn't count against it, and a dropped write still
-        /// starts it, so the wait always ends.
-        private var onDequeued: (() -> Void)?
-
-        func leftQueue() {
-            let callback = onDequeued
-            onDequeued = nil
-            callback?()
         }
 
         let data: Data
@@ -2942,16 +2966,13 @@ class MentraLive: NSObject, SGCManager {
         /// first remaining one, so stale writes never cost a drain tick each.
         func dequeue(currentEpoch: Int) -> (command: PendingMessage?, staleIds: [String]) {
             let isStale = { (command: PendingMessage) in command.wireEpoch.map { $0 != currentEpoch } ?? false }
-            let stale = commands.filter(isStale)
+            let staleIds = commands.filter(isStale).map(\.id)
             commands.removeAll(where: isStale)
-            stale.forEach { $0.leftQueue() }
-            return (commands.isEmpty ? nil : commands.removeFirst(), stale.map(\.id))
+            return (commands.isEmpty ? nil : commands.removeFirst(), staleIds)
         }
 
         func removeAll() {
-            let dropped = commands
             commands.removeAll()
-            dropped.forEach { $0.leftQueue() }
         }
     }
 
@@ -2982,8 +3003,6 @@ class MentraLive: NSObject, SGCManager {
     }
 
     private func processSendQueue(_ message: PendingMessage) async {
-        // Reply timers start once the write is out of the queue, written or dropped.
-        defer { message.leftQueue() }
         guard let peripheral = connectedPeripheral,
               let txChar = txCharacteristic
         else {
@@ -6181,26 +6200,18 @@ class MentraLive: NSObject, SGCManager {
         queueSend(data, id: id, trace: nil)
     }
 
-    func queueSend(_ data: Data, id: String, trace: BleWriteTrace?, onDequeued: (() -> Void)? = nil) {
-        enqueueWrite(data, id: id, trace: trace, wireEpoch: nil, onDequeued: onDequeued)
+    func queueSend(_ data: Data, id: String, trace: BleWriteTrace?) {
+        enqueueWrite(data, id: id, trace: trace, wireEpoch: nil)
     }
 
-    private func enqueueWrite(
-        _ data: Data,
-        id: String,
-        trace: BleWriteTrace?,
-        wireEpoch: Int?,
-        onDequeued: (() -> Void)? = nil
-    ) {
+    private func enqueueWrite(_ data: Data, id: String, trace: BleWriteTrace?, wireEpoch: Int?) {
         if let admission = wifiAdbAdmission {
-            guard currentWifiAdbAdmission(admission) else { admission.refused = true; onDequeued?(); return }
+            guard currentWifiAdbAdmission(admission) else { admission.refused = true; return }
             admission.queued += 1
         }
         let significantQueueSize = SIGNIFICANT_BLE_TRACE_QUEUE_SIZE
         // Insert synchronously on MainActor so fragments and dependent commands retain call order.
-        let queueSize = commandQueue.enqueue(PendingMessage(
-            data: data, id: id, retries: 0, trace: trace, wireEpoch: wireEpoch, onDequeued: onDequeued
-        ))
+        let queueSize = commandQueue.enqueue(PendingMessage(data: data, id: id, retries: 0, trace: trace, wireEpoch: wireEpoch))
         if trace != nil, queueSize >= significantQueueSize {
             logBleChunkTrace("queued", trace, extra: [
                 "queueSizeAfterAdd": queueSize,
@@ -7463,7 +7474,8 @@ class MentraLive: NSObject, SGCManager {
     /// next pairable advertisement lists them again.
     private func unlistNotPairable(_ name: String) {
         if cacheAdvPairing(name, pairingMode: false, pairingCode: nil, securePairingCapable: true) {
-            Bridge.removeDiscoveredDevice("Mentra Live", name)
+            guard let model = discoveredModelName(name) else { return }
+            Bridge.removeDiscoveredDevice(model, name)
         }
     }
 
@@ -7491,8 +7503,9 @@ class MentraLive: NSObject, SGCManager {
         pairingCode: String? = nil,
         securePairingCapable: Bool? = nil
     ) {
+        guard let model = discoveredModelName(name) else { return }
         Bridge.sendDiscoveredDevice(
-            "Mentra Live",
+            model,
             name,
             deviceAddress: identifier,
             rssi: rssi,
@@ -8061,16 +8074,6 @@ extension MentraLive {
         glassesMediaVolumeTimeoutWorkItem = nil
     }
 
-    /// Starts the reply timeout once the volume command has left the send queue.
-    private func startGlassesMediaVolumeTimeoutOnceSent() {
-        glassesMediaVolumeLock.lock()
-        let waiting = glassesMediaVolumeGetCompletion != nil || glassesMediaVolumeSetCompletion != nil
-        glassesMediaVolumeLock.unlock()
-        if waiting {
-            scheduleGlassesMediaVolumeTimeout()
-        }
-    }
-
     private func scheduleGlassesMediaVolumeTimeout() {
         cancelGlassesMediaVolumeTimeout()
         let work = DispatchWorkItem { [weak self] in
@@ -8192,7 +8195,7 @@ extension MentraLive {
             "V": 1,
             "B": "",
         ]
-        return sendRawK900Command(command, wakeUp: true, onDequeued: startGlassesMediaVolumeTimeoutOnceSent)
+        return sendRawK900Command(command, wakeUp: true)
     }
 
     private func sendGlassesMediaVolumeSetCommand(level: Int) -> Bool {
@@ -8205,7 +8208,7 @@ extension MentraLive {
                 "V": 1,
                 "B": bodyString,
             ]
-            return sendRawK900Command(command, wakeUp: true, onDequeued: startGlassesMediaVolumeTimeoutOnceSent)
+            return sendRawK900Command(command, wakeUp: true)
         } catch {
             Bridge.log("LIVE: Error encoding cs_vol body: \(error)")
             return false
@@ -8242,6 +8245,7 @@ extension MentraLive {
             return
         }
 
+        scheduleGlassesMediaVolumeTimeout()
         if !sendGlassesMediaVolumeGetCommand() {
             failPendingGlassesVolumeGet(
                 NSError(
@@ -8283,6 +8287,7 @@ extension MentraLive {
             return
         }
 
+        scheduleGlassesMediaVolumeTimeout()
         if !sendGlassesMediaVolumeSetCommand(level: level) {
             failPendingGlassesVolumeSet(
                 NSError(
@@ -8294,11 +8299,7 @@ extension MentraLive {
         }
     }
 
-    private func sendRawK900Command(
-        _ command: [String: Any],
-        wakeUp: Bool = false,
-        onDequeued: (() -> Void)? = nil
-    ) -> Bool {
+    private func sendRawK900Command(_ command: [String: Any], wakeUp: Bool = false) -> Bool {
         do {
             var payload = command
             if wakeUp {
@@ -8315,7 +8316,7 @@ extension MentraLive {
                 Bridge.log("LIVE: Failed to pack raw K900 command")
                 return false
             }
-            queueSend(packet, id: "-1", trace: nil, onDequeued: onDequeued)
+            queueSend(packet, id: "-1")
             return true
         } catch {
             Bridge.log("LIVE: Error building raw K900 command: \(error)")
