@@ -579,9 +579,7 @@ struct ViewState {
 
         // allow the sgc to make changes to the micRanking:
         micRanking = sgc?.sortMicRanking(list: micRanking) ?? micRanking
-        let pin = micSourcePin
-        let ranking = MicSourcePin.selectionOrder(micRanking, pin: pin)
-        // Bridge.log("MAN: updateMicState() micRanking: \(micRanking) pin: \(pin ?? "none")")
+        // Bridge.log("MAN: updateMicState() micRanking: \(micRanking)")
 
         var phoneMicUnavailable = systemMicUnavailable
 
@@ -594,7 +592,7 @@ struct ViewState {
         #endif
 
         if micEnabled {
-            for micMode in ranking {
+            for micMode in micRanking {
                 if micMode == MicTypes.PHONE_INTERNAL || micMode == MicTypes.BLUETOOTH_CLASSIC
                     || micMode == MicTypes.BLUETOOTH
                 {
@@ -645,46 +643,9 @@ struct ViewState {
         // log if no mic was found:
         if micUsed == "" && micEnabled {
             Bridge.log("MAN: No available mic found!")
-            guard let pin else { return }
-            // A pin taken while another microphone was already recording must still close it:
-            // leaving it open would keep feeding PCM that the pinned consumer will reject, with
-            // the phone's indicator lit for audio nobody uses.
-            stopMicsExcept(micUsed)
-            reportPinnedSourceUnavailable(pin)
             return
         }
 
-        stopMicsExcept(micUsed)
-    }
-
-    /// Call-scoped microphone source lock, or nil for the normal ranking.
-    ///
-    /// Only `MicTypes.GLASSES_CUSTOM` is supported today: it exists so an ACS call or a managed
-    /// stream can promise that the wearer's own microphone, and nothing else, is what reaches the
-    /// far end.
-    private var micSourcePin: String?
-
-    /// Restrict microphone selection to one source for the duration of a call, or release it.
-    ///
-    /// Releasing re-runs selection so every other consumer (cloud LC3, miniapp `audio_chunk`,
-    /// on-device STT) gets the source its own preference asks for back. A `preferred_mic` change
-    /// made while the pin is held is stored but not applied until this releases.
-    func setMicSourcePin(_ source: String?) throws {
-        let normalized = try MicSourcePin.normalize(source)
-        guard micSourcePin != normalized else { return }
-        micSourcePin = normalized
-        Bridge.log("MAN: setMicSourcePin(\(normalized ?? "nil"))")
-        updateMicState()
-    }
-
-    /// Report a pinned source that cannot be opened. Emitted rather than silently fixed, because
-    /// the fix, opening a different microphone, is the thing the pin exists to forbid.
-    private func reportPinnedSourceUnavailable(_ pin: String) {
-        Bridge.log("MAN: pinned mic source '\(pin)' is unavailable; no fallback will be started")
-        Bridge.sendMicHealth(micHealth(), reason: "pinned-source-unavailable")
-    }
-
-    private func stopMicsExcept(_ micUsed: String) {
         // go through and disable all mics after the first used one:
         var allMics = micRanking
         // add any missing mics to the list:
@@ -792,14 +753,7 @@ struct ViewState {
 
     func initSGC(_ wearable: String) {
         Bridge.log("Initializing manager for wearable: \(wearable)")
-        if wearable == DeviceTypes.UNSUPPORTED {
-            Bridge.log("MAN: unsupported Mentra product has no manager")
-            return
-        }
-        // Live and Live 2 share MentraLive. Replacing the manager would drop a scan that
-        // already found the glasses. The stored model stays the product, not the shared type.
-        let sameLiveFamily = sgc != nil && DeviceTypes.isMentraLive(sgc?.type) && DeviceTypes.isMentraLive(wearable)
-        if sgc != nil && sgc?.type != wearable && !sameLiveFamily {
+        if sgc != nil && sgc?.type != wearable {
             Bridge.log("MAN: Manager already initialized, cleaning up previous sgc")
             sgc?.cleanup()
             sgc = nil
@@ -808,9 +762,6 @@ struct ViewState {
         }
 
         if sgc != nil {
-            if DeviceTypes.isMentraLive(wearable) {
-                DeviceStore.shared.apply("glasses", "deviceModel", wearable)
-            }
             Bridge.log("MAN: SGC already initialized")
             return
         }
@@ -844,9 +795,8 @@ struct ViewState {
             }
         }
 #endif
-        // MentraLive.type is "Mentra Live" for both products. Keep Live 2 when that is what was asked for.
-        let product = wearable == DeviceTypes.LIVE_2 ? DeviceTypes.LIVE_2 : (sgc?.type ?? "")
-        DeviceStore.shared.apply("glasses", "deviceModel", product)
+        // update device model:
+        DeviceStore.shared.apply("glasses", "deviceModel", sgc?.type ?? "")
     }
 
     func initController(_ controllerModel: String) {
@@ -1105,10 +1055,8 @@ struct ViewState {
 
         // A new identity must never inherit the previous glasses' address when
         // pairing supplied only a name. Same-device reconnects retain their cache.
-        let readyName = pendingDeviceName.isEmpty ? deviceName : pendingDeviceName
-        let readyProduct = mentraProductForReady(sgc.type, pending: pendingWearable, name: readyName)
         let identityChanged = !pendingDeviceName.isEmpty &&
-            (pendingDeviceName != deviceName || !sameMentraFamily(sgc.type, defaultWearable))
+            (pendingDeviceName != deviceName || sgc.type != defaultWearable)
         if identityChanged || !pendingDeviceAddress.isEmpty {
             deviceAddress = pendingDeviceAddress
         }
@@ -1116,10 +1064,7 @@ struct ViewState {
             deviceName = pendingDeviceName
         }
         clearPendingConnection()
-        defaultWearable = readyProduct
-        if DeviceTypes.isMentraLive(readyProduct) {
-            DeviceStore.shared.apply("glasses", "deviceModel", readyProduct)
-        }
+        defaultWearable = sgc.type
         searching = false
 
         let connectionKey = "\(sgc.type):\(deviceName)"
@@ -1237,7 +1182,6 @@ struct ViewState {
         pendingController = ""
         defaultController = controller.type
         searching = false
-        searchingController = false
 
         // save the default_controller now that we're connected:
         Bridge.saveSetting("default_controller", defaultController)
@@ -1766,6 +1710,22 @@ struct ViewState {
         try liveSgc().sendCameraFovSetting(requestId: requestId, fov: fov, roiPosition: roiPosition)
     }
 
+    func sendLegacyCameraFovSetting(fov: Int, roiPosition: Int) throws {
+        let glassesConnected = DeviceStore.shared.get("glasses", "connected") as? Bool ?? false
+        guard glassesConnected else {
+            throw BluetoothSdkError(code: "not_connected", message: "Mentra Live glasses are not connected.")
+        }
+        try liveSgc().sendCameraFovSetting(requestId: nil, fov: fov, roiPosition: roiPosition)
+    }
+
+    func restoreLegacyCameraFovSetting() throws {
+        let glassesConnected = DeviceStore.shared.get("glasses", "connected") as? Bool ?? false
+        guard glassesConnected else {
+            throw BluetoothSdkError(code: "not_connected", message: "Mentra Live glasses are not connected.")
+        }
+        try liveSgc().sendCameraFovSetting()
+    }
+
     func sendCameraFovOverride(
         requestId: String,
         leaseId: String,
@@ -1818,14 +1778,6 @@ struct ViewState {
 
     func stopCameraWarmUp(requestId: String) throws {
         try liveSgc().stopCameraWarmUp(requestId: requestId)
-    }
-
-    func holdCameraLight(requestId: String, durationMs: Int) throws {
-        try liveSgc().holdCameraLight(requestId: requestId, durationMs: durationMs)
-    }
-
-    func releaseCameraLight(requestId: String) throws {
-        try liveSgc().releaseCameraLight(requestId: requestId)
     }
 
     func capturePhoto(_ request: PhotoRequest, deferred: Bool) throws {
@@ -2039,10 +1991,6 @@ struct ViewState {
         // if the pending wearable is a controller, don't disconnect, use the controller manager to connect
         if ControllerTypes.ALL.contains(pendingWearable) {
             controller?.disconnect()
-            // controller can be nil here: during R1 pairing, disconnectController() runs just before this
-            // call and clears it. Re-create it (as connectDevice does) so connectById is not a silent no-op.
-            initController(pendingWearable)
-            searchingController = true
             controller?.connectById(name)
             return
         }
@@ -2076,10 +2024,6 @@ struct ViewState {
 
     func connectDevice(_ deviceModel: String, _ deviceName: String) {
         Bridge.log("MAN: Connecting to device: \(deviceModel) \(deviceName)")
-        if deviceModel == DeviceTypes.UNSUPPORTED {
-            Bridge.log("MAN: refusing to connect an unsupported Mentra product")
-            return
-        }
         if DeviceTypes.ALL.contains(deviceModel) {
             pendingWearable = deviceModel
             initSGC(pendingWearable)
@@ -2145,23 +2089,6 @@ struct ViewState {
         if clearPendingConnection {
             self.clearPendingConnection()
         }
-    }
-
-    /// Live and Live 2 share one manager. A reconnect must not look like a different product.
-    private func sameMentraFamily(_ left: String?, _ right: String?) -> Bool {
-        if left == right { return true }
-        return DeviceTypes.isMentraLive(left) && DeviceTypes.isMentraLive(right)
-    }
-
-    /// MentraLive.type is always "Mentra Live". The saved product stays Live 2 when the scan,
-    /// the glasses store, or the stored Bluetooth name already said so.
-    private func mentraProductForReady(_ implementation: String, pending: String, name: String) -> String {
-        guard DeviceTypes.isMentraLive(implementation) else { return implementation }
-        let reported = DeviceStore.shared.get("glasses", "deviceModel") as? String
-        if pending == DeviceTypes.LIVE_2 || reported == DeviceTypes.LIVE_2 || name.lowercased().hasPrefix("mentralive2_") {
-            return DeviceTypes.LIVE_2
-        }
-        return DeviceTypes.LIVE
     }
 
     private func clearPendingConnection() {
@@ -2242,10 +2169,6 @@ struct ViewState {
 
     func findCompatibleDevices(_ deviceModel: String) {
         Bridge.log("MAN: Searching for compatible device names for: \(deviceModel)")
-        if deviceModel == DeviceTypes.UNSUPPORTED {
-            Bridge.log("MAN: not scanning for an unsupported Mentra product")
-            return
-        }
 
         // reset the search results:
         searchResults = []
