@@ -163,13 +163,16 @@ private final class PendingStreamStart {
     }
 }
 
+/// One answer from the glasses, which any number of callers may wait for: each gets it, or the
+/// same error once it fails or times out.
 @MainActor
 final class PendingResponse<T> {
     private let operation: String
     /// The operation without per-request ids, so timeouts group in analytics.
     private let telemetryOperation: String
     private let onTimeout: ((String) -> Void)?
-    private var continuation: CheckedContinuation<T, Error>?
+    /// Everyone waiting for the answer, by wait.
+    private var waiters: [UUID: CheckedContinuation<T, Error>] = [:]
     private var timeoutTask: Task<Void, Never>?
     private var timeoutMs: Int?
     private var result: Result<T, Error>?
@@ -205,8 +208,8 @@ final class PendingResponse<T> {
         completed = true
         result = .success(value)
         timeoutTask?.cancel()
-        continuation?.resume(returning: value)
-        continuation = nil
+        for waiter in waiters.values { waiter.resume(returning: value) }
+        waiters = [:]
     }
 
     func reject(_ error: Error) {
@@ -214,13 +217,13 @@ final class PendingResponse<T> {
         completed = true
         result = .failure(error)
         timeoutTask?.cancel()
-        continuation?.resume(throwing: error)
-        continuation = nil
+        for waiter in waiters.values { waiter.resume(throwing: error) }
+        waiters = [:]
     }
 
     /// Give the request its whole timeout again from now, for a request asked anew.
     func restartTimeout() {
-        guard !completed, continuation != nil else { return }
+        guard !completed, !waiters.isEmpty else { return }
         armTimeout()
     }
 
@@ -252,9 +255,13 @@ final class PendingResponse<T> {
         if let result {
             return try result.get()
         }
+        let id = UUID()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                self.continuation = continuation
+                let joining = !self.waiters.isEmpty
+                self.waiters[id] = continuation
+                // A later waiter joins the wait under way, and its timeout.
+                if joining { return }
                 self.timeoutMs = timeoutMs
                 // The timeout runs from when the request has left the BLE send queue: right
                 // after connect it can wait seconds behind other paced writes. Until then only
@@ -262,7 +269,7 @@ final class PendingResponse<T> {
                 var sent = false
                 afterQueuedWritesSent { [weak self] in
                     sent = true
-                    guard let self, !self.completed, self.continuation != nil else { return }
+                    guard let self, !self.completed, !self.waiters.isEmpty else { return }
                     self.armTimeout()
                 }
                 if !sent { armTimeout(extraMs: Self.sendStallGuardMs) }
@@ -270,12 +277,10 @@ final class PendingResponse<T> {
         } onCancel: {
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                reject(
-                    BluetoothSdkError(
-                        code: "request_cancelled",
-                        message: "\(operation) was cancelled."
-                    )
-                )
+                let cancelled = BluetoothSdkError(code: "request_cancelled", message: "\(operation) was cancelled.")
+                // The last waiter cancels the request; one of several stops waiting, and the others still get the answer.
+                guard waiters.count > 1 else { return reject(cancelled) }
+                waiters.removeValue(forKey: id)?.resume(throwing: cancelled)
             }
         }
     }
@@ -473,7 +478,7 @@ public final class MentraBluetoothSDK {
         defaultDeviceApplyGeneration += 1
         let generation = defaultDeviceApplyGeneration
         suppressDefaultDeviceEvents = true
-        DeviceStore.shared.apply(ObservableStore.bluetoothCategory, "default_wearable", device.productName)
+        DeviceStore.shared.apply(ObservableStore.bluetoothCategory, "default_wearable", device.model.deviceType)
         DeviceStore.shared.apply(ObservableStore.bluetoothCategory, "device_name", device.name)
         DeviceStore.shared.apply(ObservableStore.bluetoothCategory, "device_address", device.identifier ?? "")
         DeviceStore.shared.apply(ObservableStore.bluetoothCategory, "project_name", device.projectName ?? "")
@@ -498,23 +503,12 @@ public final class MentraBluetoothSDK {
     }
 
     public func startScan(model: DeviceModel) throws {
-        try startScan(productModel: model.deviceType)
-    }
-
-    /// `productModel` is the product the person picked, including Mentra Live 2. The Bluetooth
-    /// implementation is still Mentra Live; collapsing the string here would store Live 1.
-    public func startScan(productModel: String) throws {
-        if productModel == DeviceTypes.UNSUPPORTED {
-            Bridge.log("SDK: not scanning for an unsupported Mentra product")
-            return
-        }
-        let model = DeviceModel.fromDeviceType(productModel)
         if model != .simulated {
             try BluetoothAvailability.shared.requirePoweredOn(operation: "scan for glasses")
         }
         discoveredDeviceNames.removeAll()
         DeviceStore.shared.apply(ObservableStore.bluetoothCategory, "searching", true)
-        DeviceManager.shared.findCompatibleDevices(productModel)
+        DeviceManager.shared.findCompatibleDevices(model.deviceType)
     }
 
     public func stopScan() {
@@ -564,12 +558,7 @@ public final class MentraBluetoothSDK {
         do {
             emitScanResults([], forSession: id)
             try startScan(model: model)
-            emitScanResults(
-                bluetoothStatus.searchResults.filter {
-                    $0.model == model || ($0.model == .unsupported && model == .mentraLive)
-                },
-                forSession: id
-            )
+            emitScanResults(bluetoothStatus.searchResults.filter { $0.model == model }, forSession: id)
             activeSession.timeoutTask = Task { [weak self] in
                 let nanoseconds = UInt64(normalizedTimeout * 1_000_000_000)
                 try? await Task.sleep(nanoseconds: nanoseconds)
@@ -584,12 +573,6 @@ public final class MentraBluetoothSDK {
     }
 
     public func connect(to device: Device, options: ConnectOptions = ConnectOptions()) throws {
-        if device.model == .unsupported {
-            throw BluetoothSdkError(
-                code: "unsupported_mentra_product",
-                message: "This Mentra product needs a newer app."
-            )
-        }
         clearBluetoothRestoreIntent()
         if device.model != .simulated {
             try BluetoothAvailability.shared.requirePoweredOn(operation: "connect to glasses")
@@ -620,7 +603,7 @@ public final class MentraBluetoothSDK {
                 device.securePairingCapable ?? ""
             )
         }
-        DeviceStore.shared.apply(ObservableStore.bluetoothCategory, "pending_wearable", device.productName)
+        DeviceStore.shared.apply(ObservableStore.bluetoothCategory, "pending_wearable", device.model.deviceType)
         DeviceManager.shared.connectByName(device.name, requiresAncs: options.requiresAncs)
     }
 
@@ -822,7 +805,7 @@ public final class MentraBluetoothSDK {
         DeviceStore.shared.apply(ObservableStore.bluetoothCategory, "loudness_gate_enabled", enabled)
     }
 
-    /// Mentra Live only. Power the glasses off after 20 minutes unworn. On by default; the SDK
+    /// Mentra Live only. Power the glasses off after 20 minutes unworn. Off by default; the SDK
     /// resends its value on every connection and forgets it when the app restarts.
     public func setAutoPowerOffEnabled(_ enabled: Bool) async throws {
         DeviceStore.shared.apply(ObservableStore.bluetoothCategory, "auto_power_off_enabled", enabled)
@@ -947,6 +930,25 @@ public final class MentraBluetoothSDK {
         return result
     }
 
+    /// Compatibility path for ASG clients that support only the older one-way FOV command.
+    public func setLegacyCameraFov(_ fov: CameraFov) throws -> CameraFovResult {
+        try DeviceManager.shared.sendLegacyCameraFovSetting(
+            fov: fov.fov,
+            roiPosition: fov.roiPosition.rawValue
+        )
+        return CameraFovResult(
+            requestId: "legacy",
+            fov: fov.fov,
+            roiPosition: fov.roiPosition,
+            timestamp: Int(Date().timeIntervalSince1970 * 1000)
+        )
+    }
+
+    /// Restores the persistent base FOV without requiring a settings acknowledgement.
+    public func restoreLegacyCameraFov() throws {
+        try DeviceManager.shared.restoreLegacyCameraFovSetting()
+    }
+
     public func setCameraFovOverride(
         leaseId: String,
         fov: CameraFov,
@@ -1028,21 +1030,6 @@ public final class MentraBluetoothSDK {
 
     public func setPreferredMic(_ preferredMic: MicPreference) {
         DeviceStore.shared.apply(ObservableStore.bluetoothCategory, "preferred_mic", preferredMic.rawValue)
-    }
-
-    /// Lock microphone selection to one source until it is released with `nil`.
-    ///
-    /// Distinct from `setPreferredMic`: a preference is a ranking the SDK may fall through, while a
-    /// pin forbids the fallback and reports `mic_health` with `reason: "pinned-source-unavailable"`
-    /// instead. It exists for consumers that told a remote party which microphone they are
-    /// hearing, such as an ACS call, where quietly substituting the phone microphone is worse than
-    /// no audio at all. Only `"glasses"` is supported; anything else throws.
-    public func setMicSourcePin(_ source: String?) throws {
-        do {
-            try DeviceManager.shared.setMicSourcePin(source)
-        } catch let error as MicSourcePin.UnsupportedSource {
-            throw BluetoothSdkError(code: "unsupported_mic_source_pin", message: error.localizedDescription)
-        }
     }
 
     public func setOwnAppAudioPlaying(_ playing: Bool) {
@@ -2702,8 +2689,7 @@ public final class MentraBluetoothSDK {
             model: DeviceModel.fromDeviceType(model),
             name: name,
             identifier: identifier,
-            projectName: projectName,
-            productName: model
+            projectName: projectName
         )
     }
 
