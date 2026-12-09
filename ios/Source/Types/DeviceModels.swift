@@ -22,8 +22,6 @@ public enum DeviceModel: String {
     case ar99
     case simulated
     case r1
-    /// A future Mentra product. Not the Mentra Live implementation and not pairable.
-    case unsupported
 
     public var deviceType: String {
         switch self {
@@ -33,8 +31,6 @@ public enum DeviceModel: String {
             DeviceTypes.G2
         case .mentraLive:
             DeviceTypes.LIVE
-        case .unsupported:
-            DeviceTypes.UNSUPPORTED
         case .mentraNex:
             DeviceTypes.NEX
         case .mach1:
@@ -60,10 +56,8 @@ public enum DeviceModel: String {
             .g1
         case DeviceTypes.G2:
             .g2
-        case DeviceTypes.LIVE, DeviceTypes.LIVE_2:
+        case DeviceTypes.LIVE:
             .mentraLive
-        case DeviceTypes.UNSUPPORTED:
-            .unsupported
         case DeviceTypes.NEX:
             .mentraNex
         case DeviceTypes.MACH1:
@@ -98,9 +92,6 @@ public struct Device: Identifiable, Equatable, CustomStringConvertible {
     public let pairingMode: Bool?
     public let pairingCode: String?
     public let securePairingCapable: Bool?
-    /// The product string discovery resolved. Live 2 shares the Mentra Live implementation
-    /// (`model` stays `.mentraLive`) but this stays "Mentra Live 2".
-    public let productName: String
 
     public init(
         model: DeviceModel,
@@ -111,8 +102,7 @@ public struct Device: Identifiable, Equatable, CustomStringConvertible {
         id: String? = nil,
         pairingMode: Bool? = nil,
         pairingCode: String? = nil,
-        securePairingCapable: Bool? = nil,
-        productName: String? = nil
+        securePairingCapable: Bool? = nil
     ) {
         self.model = model
         self.name = name
@@ -123,7 +113,6 @@ public struct Device: Identifiable, Equatable, CustomStringConvertible {
         self.pairingMode = pairingMode
         self.pairingCode = pairingCode
         self.securePairingCapable = securePairingCapable
-        self.productName = productName ?? model.deviceType
     }
 
     public var description: String {
@@ -133,7 +122,7 @@ public struct Device: Identifiable, Equatable, CustomStringConvertible {
     var dictionary: [String: Any] {
         var values: [String: Any] = [
             "id": id,
-            "model": productName,
+            "model": model.deviceType,
             "name": name,
         ]
         if let identifier, !identifier.isEmpty {
@@ -172,8 +161,7 @@ public struct Device: Identifiable, Equatable, CustomStringConvertible {
             id: stringValue(values, "id"),
             pairingMode: boolValue(values, "pairingMode"),
             pairingCode: stringValue(values, "pairingCode").flatMap { $0.isEmpty ? nil : $0 },
-            securePairingCapable: boolValue(values, "securePairingCapable"),
-            productName: model
+            securePairingCapable: boolValue(values, "securePairingCapable")
         )
     }
 }
