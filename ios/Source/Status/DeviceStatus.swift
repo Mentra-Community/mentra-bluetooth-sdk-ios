@@ -519,7 +519,7 @@ struct BluetoothStatus: CustomStringConvertible {
 
     func withDefaultDevice(_ device: Device?) -> BluetoothStatus {
         applying(BluetoothStatusUpdate(values: [
-            "default_wearable": device?.productName ?? "",
+            "default_wearable": device?.model.deviceType ?? "",
             "device_name": device?.name ?? "",
             "device_address": device?.identifier ?? "",
         ]))
@@ -684,8 +684,7 @@ struct BluetoothStatus: CustomStringConvertible {
         return Device(
             model: DeviceModel.fromDeviceType(defaultWearable),
             name: deviceName,
-            identifier: deviceAddress.isEmpty ? nil : deviceAddress,
-            productName: defaultWearable
+            identifier: deviceAddress.isEmpty ? nil : deviceAddress
         )
     }
 
