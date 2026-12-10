@@ -478,7 +478,7 @@ public final class MentraBluetoothSDK {
         defaultDeviceApplyGeneration += 1
         let generation = defaultDeviceApplyGeneration
         suppressDefaultDeviceEvents = true
-        DeviceStore.shared.apply(ObservableStore.bluetoothCategory, "default_wearable", device.model.deviceType)
+        DeviceStore.shared.apply(ObservableStore.bluetoothCategory, "default_wearable", device.productName)
         DeviceStore.shared.apply(ObservableStore.bluetoothCategory, "device_name", device.name)
         DeviceStore.shared.apply(ObservableStore.bluetoothCategory, "device_address", device.identifier ?? "")
         DeviceStore.shared.apply(ObservableStore.bluetoothCategory, "project_name", device.projectName ?? "")
@@ -503,12 +503,23 @@ public final class MentraBluetoothSDK {
     }
 
     public func startScan(model: DeviceModel) throws {
+        try startScan(productModel: model.deviceType)
+    }
+
+    /// `productModel` is the product the person picked, including Mentra Live 2. The Bluetooth
+    /// implementation is still Mentra Live; collapsing the string here would store Live 1.
+    public func startScan(productModel: String) throws {
+        if productModel == DeviceTypes.UNSUPPORTED {
+            Bridge.log("SDK: not scanning for an unsupported Mentra product")
+            return
+        }
+        let model = DeviceModel.fromDeviceType(productModel)
         if model != .simulated {
             try BluetoothAvailability.shared.requirePoweredOn(operation: "scan for glasses")
         }
         discoveredDeviceNames.removeAll()
         DeviceStore.shared.apply(ObservableStore.bluetoothCategory, "searching", true)
-        DeviceManager.shared.findCompatibleDevices(model.deviceType)
+        DeviceManager.shared.findCompatibleDevices(productModel)
     }
 
     public func stopScan() {
@@ -558,7 +569,12 @@ public final class MentraBluetoothSDK {
         do {
             emitScanResults([], forSession: id)
             try startScan(model: model)
-            emitScanResults(bluetoothStatus.searchResults.filter { $0.model == model }, forSession: id)
+            emitScanResults(
+                bluetoothStatus.searchResults.filter {
+                    $0.model == model || ($0.model == .unsupported && model == .mentraLive)
+                },
+                forSession: id
+            )
             activeSession.timeoutTask = Task { [weak self] in
                 let nanoseconds = UInt64(normalizedTimeout * 1_000_000_000)
                 try? await Task.sleep(nanoseconds: nanoseconds)
@@ -573,6 +589,12 @@ public final class MentraBluetoothSDK {
     }
 
     public func connect(to device: Device, options: ConnectOptions = ConnectOptions()) throws {
+        if device.model == .unsupported {
+            throw BluetoothSdkError(
+                code: "unsupported_mentra_product",
+                message: "This Mentra product needs a newer app."
+            )
+        }
         clearBluetoothRestoreIntent()
         if device.model != .simulated {
             try BluetoothAvailability.shared.requirePoweredOn(operation: "connect to glasses")
@@ -603,7 +625,7 @@ public final class MentraBluetoothSDK {
                 device.securePairingCapable ?? ""
             )
         }
-        DeviceStore.shared.apply(ObservableStore.bluetoothCategory, "pending_wearable", device.model.deviceType)
+        DeviceStore.shared.apply(ObservableStore.bluetoothCategory, "pending_wearable", device.productName)
         DeviceManager.shared.connectByName(device.name, requiresAncs: options.requiresAncs)
     }
 
@@ -805,7 +827,7 @@ public final class MentraBluetoothSDK {
         DeviceStore.shared.apply(ObservableStore.bluetoothCategory, "loudness_gate_enabled", enabled)
     }
 
-    /// Mentra Live only. Power the glasses off after 20 minutes unworn. Off by default; the SDK
+    /// Mentra Live only. Power the glasses off after 20 minutes unworn. On by default; the SDK
     /// resends its value on every connection and forgets it when the app restarts.
     public func setAutoPowerOffEnabled(_ enabled: Bool) async throws {
         DeviceStore.shared.apply(ObservableStore.bluetoothCategory, "auto_power_off_enabled", enabled)
@@ -930,25 +952,6 @@ public final class MentraBluetoothSDK {
         return result
     }
 
-    /// Compatibility path for ASG clients that support only the older one-way FOV command.
-    public func setLegacyCameraFov(_ fov: CameraFov) throws -> CameraFovResult {
-        try DeviceManager.shared.sendLegacyCameraFovSetting(
-            fov: fov.fov,
-            roiPosition: fov.roiPosition.rawValue
-        )
-        return CameraFovResult(
-            requestId: "legacy",
-            fov: fov.fov,
-            roiPosition: fov.roiPosition,
-            timestamp: Int(Date().timeIntervalSince1970 * 1000)
-        )
-    }
-
-    /// Restores the persistent base FOV without requiring a settings acknowledgement.
-    public func restoreLegacyCameraFov() throws {
-        try DeviceManager.shared.restoreLegacyCameraFovSetting()
-    }
-
     public func setCameraFovOverride(
         leaseId: String,
         fov: CameraFov,
@@ -1030,6 +1033,21 @@ public final class MentraBluetoothSDK {
 
     public func setPreferredMic(_ preferredMic: MicPreference) {
         DeviceStore.shared.apply(ObservableStore.bluetoothCategory, "preferred_mic", preferredMic.rawValue)
+    }
+
+    /// Lock microphone selection to one source until it is released with `nil`.
+    ///
+    /// Distinct from `setPreferredMic`: a preference is a ranking the SDK may fall through, while a
+    /// pin forbids the fallback and reports `mic_health` with `reason: "pinned-source-unavailable"`
+    /// instead. It exists for consumers that told a remote party which microphone they are
+    /// hearing, such as an ACS call, where quietly substituting the phone microphone is worse than
+    /// no audio at all. Only `"glasses"` is supported; anything else throws.
+    public func setMicSourcePin(_ source: String?) throws {
+        do {
+            try DeviceManager.shared.setMicSourcePin(source)
+        } catch let error as MicSourcePin.UnsupportedSource {
+            throw BluetoothSdkError(code: "unsupported_mic_source_pin", message: error.localizedDescription)
+        }
     }
 
     public func setOwnAppAudioPlaying(_ playing: Bool) {
@@ -1409,6 +1427,30 @@ public final class MentraBluetoothSDK {
         }
         try await sendDelivered("stop the camera warm-up") {
             try DeviceManager.shared.stopCameraWarmUp(requestId: effectiveRequestId)
+        }
+    }
+
+    /// Holds or renews `requestId`'s camera-light lease on the glasses. Returns once the glasses received it.
+    public func holdCameraLightLease(requestId: String, durationMs: Int) async throws {
+        guard let effectiveRequestId = nonBlankRequestId(requestId) else {
+            throw BluetoothSdkError(
+                code: "invalid_request", message: "A camera-light request ID is required."
+            )
+        }
+        try await sendDelivered("hold the camera light") {
+            try DeviceManager.shared.holdCameraLight(requestId: effectiveRequestId, durationMs: durationMs)
+        }
+    }
+
+    /// Ends `requestId`'s camera-light lease. Returns once the glasses received it.
+    public func releaseCameraLight(requestId: String) async throws {
+        guard let effectiveRequestId = nonBlankRequestId(requestId) else {
+            throw BluetoothSdkError(
+                code: "invalid_request", message: "A camera-light request ID is required."
+            )
+        }
+        try await sendDelivered("release the camera light") {
+            try DeviceManager.shared.releaseCameraLight(requestId: effectiveRequestId)
         }
     }
 
@@ -2689,7 +2731,8 @@ public final class MentraBluetoothSDK {
             model: DeviceModel.fromDeviceType(model),
             name: name,
             identifier: identifier,
-            projectName: projectName
+            projectName: projectName,
+            productName: model
         )
     }
 
