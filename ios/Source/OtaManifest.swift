@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 
 enum OtaManifestDefaults {
@@ -81,7 +80,7 @@ enum OtaManifestChecker {
         return url.absoluteString
     }
 
-    static func fetchData(_ otaVersionUrl: String) async throws -> Data {
+    static func fetch(_ otaVersionUrl: String) async throws -> OtaManifest {
         guard let url = URL(string: otaVersionUrl) else {
             throw BluetoothSdkError(code: "invalid_ota_url", message: "OTA version URL must be a valid http(s) URL.")
         }
@@ -95,41 +94,7 @@ enum OtaManifestChecker {
                 message: "OTA manifest request failed with HTTP \(httpResponse.statusCode) for \(otaVersionUrl)."
             )
         }
-        return data
-    }
-
-    private static let modelKey = "mentra_live"
-
-    /// Mentra Live's manifest from `otaVersionUrl`, and the URL the glasses must get in ota_start,
-    /// or nil when it names none. Releases pin an OTA index, `{mentra_live: {url, sha256},
-    /// mentra_live_2: {...}}`: the manifest is Mentra Live's entry, checked against its sha256.
-    /// A file without a mentra_live entry is a manifest itself (an older release with its nested
-    /// mentra_live_2 pointer, a self-hosted bundle, an
-    /// override); Mentra Live 2's (`product: "mentra-live-2"`) is not Mentra Live's. The SDK only
-    /// updates Mentra Live: its checker reads Mentra Live's keys (ASG APK, MTK, BES).
-    static func resolve(
-        _ otaVersionUrl: String,
-        fetch: (String) async throws -> Data = fetchData
-    ) async throws -> (url: String, manifest: OtaManifest)? {
-        let data = try await fetch(otaVersionUrl)
-        let file = try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
-        guard file[modelKey] != nil else {
-            if file["product"] as? String == "mentra-live-2" { return nil }
-            return (otaVersionUrl, try JSONDecoder().decode(OtaManifest.self, from: data))
-        }
-        guard let entry = file[modelKey] as? [String: Any],
-              let url = entry["url"] as? String, url.hasPrefix("https://"),
-              let sha256 = entry["sha256"] as? String,
-              sha256.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil
-        else {
-            throw BluetoothSdkError(code: "invalid_ota_manifest", message: "OTA index \(otaVersionUrl) has an invalid \(modelKey) entry.")
-        }
-        let manifest = try await fetch(url)
-        let actual = SHA256.hash(data: manifest).map { String(format: "%02x", $0) }.joined()
-        guard actual == sha256 else {
-            throw BluetoothSdkError(code: "invalid_ota_manifest", message: "OTA manifest \(url) has sha256 \(actual), not \(sha256).")
-        }
-        return (url, try JSONDecoder().decode(OtaManifest.self, from: manifest))
+        return try JSONDecoder().decode(OtaManifest.self, from: data)
     }
 
     static func hasUpdate(
