@@ -833,30 +833,10 @@ extension MentraLive: CBCentralManagerDelegate {
             return
         }
 
-        // Manufacturer data decides the product. A name-only packet is incomplete: the model ID
-        // is in the scan response and may arrive on the next callback.
-        let discovery = MentraDiscovery.classify(
-            name: name,
-            manufacturerData: advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data
-        )
-        switch discovery.kind {
-        case .incomplete, .malformed:
-            return
-        case .unsupported:
-            pairFlow("discover", "name=\(name) unsupported-model-id=\(discovery.modelId ?? -1)")
-            Bridge.sendDiscoveredDevice(
-                DeviceTypes.UNSUPPORTED,
-                name,
-                deviceAddress: peripheral.identifier.uuidString,
-                rssi: rssi?.intValue,
-                pairingMode: false
-            )
-            return
-        case .supported, .legacy:
-            break
-        }
-
-        if discovery.kind == .supported || discovery.kind == .legacy {
+        // Check for compatible device names
+        if name == "Xy_A" || name.hasPrefix("XyBLE_") || name.hasPrefix("MENTRA_LIVE_BLE")
+            || name.hasPrefix("MENTRA_LIVE_BT") || name.lowercased().hasPrefix("mentra_live")
+        {
             let savedDeviceName = UserDefaults.standard.string(forKey: PREFS_DEVICE_NAME)
             let isReconnectTarget = savedDeviceName.map {
                 ConnectedDeviceMatcher.sameSavedName(.mentraLive, saved: $0, advertised: name)
@@ -873,9 +853,7 @@ extension MentraLive: CBCentralManagerDelegate {
                 return
             }
 
-            guard let model = discovery.model else { return }
-            discoveredModels[name] = model
-            let glassType = name == "Xy_A" ? "Standard" : model
+            let glassType = name == "Xy_A" ? "Standard" : "Mentra Live"
             let trailer = parseSecurePairingTrailer(advertisementData)
             // A packet without the trailer from a peripheral that just showed it is a partial
             // advertisement, not legacy firmware. Do not publish it: the scan list would show a
@@ -1006,8 +984,8 @@ extension MentraLive: CBCentralManagerDelegate {
                 // setupAudioPairing(deviceName: deviceName)
             }
 
-            // Discover services: Mentra Live's, and the BES update service Mentra Live 2 offers.
-            peripheral.discoverServices([SERVICE_UUID, BES_UPDATE_SERVICE_UUID])
+            // Discover services
+            peripheral.discoverServices([SERVICE_UUID])
         }
     }
 
@@ -1051,9 +1029,6 @@ extension MentraLive: CBCentralManagerDelegate {
             self.isConnecting = false
 
             self.connectedPeripheral = nil
-            self.besUpdateChannel?.onLinkLost()
-            self.besUpdateChannel = nil
-            self.besUpdateCharacteristic = nil
             self.clearPhysicalReadiness()
             self.connected = false
             self.glassesSessionId = nil // Fresh BLE session starts with no sid known
@@ -1157,9 +1132,6 @@ extension MentraLive: CBPeripheralDelegate {
 
             guard let services = peripheral.services else { return }
 
-            for service in services where service.uuid == BES_UPDATE_SERVICE_UUID {
-                peripheral.discoverCharacteristics([BES_UPDATE_CHAR_UUID], for: service)
-            }
             for service in services where service.uuid == SERVICE_UUID {
                 Bridge.log("LIVE: Found UART service, discovering characteristics...")
                 peripheral.discoverCharacteristics(
@@ -1185,12 +1157,6 @@ extension MentraLive: CBPeripheralDelegate {
             }
 
             guard let characteristics = service.characteristics else { return }
-
-            // The BES update service is optional and sets nothing else up.
-            if service.uuid == BES_UPDATE_SERVICE_UUID {
-                self.besUpdateCharacteristic = characteristics.first { $0.uuid == self.BES_UPDATE_CHAR_UUID }
-                return
-            }
 
             for characteristic in characteristics {
                 // Log characteristic properties for debugging
@@ -1342,11 +1308,6 @@ extension MentraLive: CBPeripheralDelegate {
             // }
             // Bridge.log("Thread-\(threadId): 🔍 Processing received data - \(data.count) bytes")
 
-            if uuid == BES_UPDATE_CHAR_UUID {
-                self.besUpdateChannel?.onNotification(data)
-                return
-            }
-
             // Handle LC3 audio data separately (dedicated characteristic for LC3-capable devices)
             if uuid == LC3_READ_UUID && self.supportsLC3Audio {
                 // Bridge.log("LIVE: Received data on LC3_READ characteristic (audio input)")
@@ -1359,14 +1320,9 @@ extension MentraLive: CBPeripheralDelegate {
         }
     }
 
-    nonisolated func peripheral(_: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
+    nonisolated func peripheral(_: CBPeripheral, didWriteValueFor _: CBCharacteristic, error: Error?) {
         let errorDescription = error?.localizedDescription
-        let uuid = characteristic.uuid
         DispatchQueue.main.async { [weak self] in
-            if uuid == self?.BES_UPDATE_CHAR_UUID {
-                self?.besUpdateChannel?.onWritten(errorDescription.map { BesUpdateChannelError(message: $0) })
-                return
-            }
             if let errorDescription {
                 Bridge.log("LIVE: Error writing characteristic: \(errorDescription)")
                 self?.logBleWriteTrace("write_callback", self?.pending?.trace, extra: [
@@ -1389,10 +1345,6 @@ extension MentraLive: CBPeripheralDelegate {
         let notifyError = error
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            if uuid == self.BES_UPDATE_CHAR_UUID {
-                self.besUpdateChannel?.onSubscribed(errorDescription.map { BesUpdateChannelError(message: $0) })
-                return
-            }
             if let errorDescription {
                 Bridge.log("LIVE: Error updating notification state: \(errorDescription)")
                 // Insufficient authentication/encryption on the RX subscribe is the glasses
@@ -1721,9 +1673,6 @@ class MentraLive: NSObject, SGCManager {
     // LC3 Audio UUIDs (for K901+ devices with microphone support)
     private let LC3_READ_UUID = CBUUID(string: "6E400002-B5A3-F393-E0A9-E50E24DCCA9E")
     private let LC3_WRITE_UUID = CBUUID(string: "6E400003-B5A3-F393-E0A9-E50E24DCCA9E")
-    // The BES's own update service: the BES update channel, which ends at the BES.
-    private let BES_UPDATE_SERVICE_UUID = CBUUID(string: "66666666-6666-6666-6666-666666666666")
-    private let BES_UPDATE_CHAR_UUID = CBUUID(string: "77777777-7777-7777-7777-777777777777")
 
     private let FILE_SAVE_DIR = "MentraLive_Images"
 
@@ -1823,36 +1772,6 @@ class MentraLive: NSObject, SGCManager {
     private var connectedPeripheral: CBPeripheral? {
         didSet { _ = beginBleNotificationSession(source: connectedPeripheral) }
     }
-    private var besUpdateCharacteristic: CBCharacteristic?
-    /// The open BES update channel, which this link routes its callbacks to.
-    private var besUpdateChannel: MentraLiveBesUpdateChannel?
-
-    /// The BES update channel: the BES's own update service on this link. One at a time; the
-    /// caller opens it (`open()` blocks) and closes it off the main thread.
-    func attachBesUpdateChannel() throws -> MentraLiveBesUpdateChannel {
-        guard let peripheral = connectedPeripheral else {
-            throw BesUpdateChannelError(message: "No Mentra Live glasses are connected")
-        }
-        guard let characteristic = besUpdateCharacteristic else {
-            throw BesUpdateChannelError(message: "These glasses do not offer the BES update service (6666/7777)")
-        }
-        guard besUpdateChannel == nil else {
-            throw BesUpdateChannelError(message: "The BES update channel is already open")
-        }
-        // An acknowledged single write is ATT MTU - 3, as an unacknowledged one is; a larger one
-        // would become a long write.
-        let channel = MentraLiveBesUpdateChannel(
-            gatt: MentraLiveBesUpdateGatt(live: self, peripheral: peripheral, characteristic: characteristic),
-            maxWriteSize: peripheral.maximumWriteValueLength(for: .withoutResponse)
-        )
-        besUpdateChannel = channel
-        return channel
-    }
-
-    fileprivate func releaseBesUpdateChannel(_ channel: MentraLiveBesUpdateChannel) {
-        if besUpdateChannel === channel { besUpdateChannel = nil }
-    }
-
     /// Peripheral for the in-flight connect; used to ignore stale disconnect/fail callbacks.
     private var connectingPeripheral: CBPeripheral?
     private var txCharacteristic: CBCharacteristic?
@@ -2087,28 +2006,6 @@ class MentraLive: NSObject, SGCManager {
     /// connected / scan replay) must not drop these flags: omitting them makes a
     /// secure idle unit look like pairable legacy firmware.
     private var discoveredAdvPairing = [String: CachedAdvPairing]()
-    /// Mentra Live or Mentra Live 2 for each name this scan saw, from the advertisement's model ID.
-    private var discoveredModels = [String: String]()
-
-    /// Bonded-device and reconnect recovery, when no advertisement is available. Nil is not Mentra Live.
-    nonisolated static func modelForName(_ name: String?) -> String? {
-        MentraDiscovery.knownNameModel(name)
-    }
-
-    /// Model ID wins over the name. A nil ID is the no-advertisement recovery in `modelForName`,
-    /// not a scan-response packet: scan classification is `MentraDiscovery`.
-    nonisolated static func modelForAdvertisement(modelId: Int?, name: String?) -> String? {
-        guard let modelId else { return modelForName(name) }
-        switch modelId {
-        case MentraLivePairingAdvertisement.modelIdLive: return DeviceTypes.LIVE
-        case MentraLivePairingAdvertisement.modelIdLive2: return DeviceTypes.LIVE_2
-        default: return nil
-        }
-    }
-
-    private func discoveredModelName(_ name: String) -> String? {
-        discoveredModels[name] ?? Self.modelForName(name)
-    }
 
     private struct CachedAdvPairing: Equatable {
         let pairingMode: Bool
@@ -3745,14 +3642,6 @@ class MentraLive: NSObject, SGCManager {
         }
 
         switch type {
-        case "transport", "transport_ack":
-            // The glasses transport's frames, for @mentra/bluetooth-sdk/transport.
-            if let data = try? JSONSerialization.data(withJSONObject: json),
-               let frame = String(data: data, encoding: .utf8)
-            {
-                Bridge.sendTypedMessage("transport_frame", body: ["frame": frame])
-            }
-            return
         case "hotspot_keepalive":
             // Sent every few seconds while the glasses hotspot is up. Receiving it is the whole
             // point: each BLE notification lets iOS run this app a little longer, so a gallery or
@@ -6781,15 +6670,6 @@ class MentraLive: NSObject, SGCManager {
         return true
     }
 
-    /// Sends one frame of the glasses transport (`@mentra/bluetooth-sdk/transport`) on this
-    /// link's message path. False when no glasses are connected.
-    func sendTransportFrame(_ frame: String) -> Bool {
-        guard connected, let data = frame.data(using: .utf8),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else { return false }
-        return sendJson(json, wakeUp: false, requireAck: true, bridgeLogging: true)
-    }
-
     /// Sends with wakeup as `GlassesWakeRule` decides for the message.
     func sendJson(
         _ jsonOriginal: [String: Any],
@@ -7670,8 +7550,7 @@ class MentraLive: NSObject, SGCManager {
     /// next pairable advertisement lists them again.
     private func unlistNotPairable(_ name: String) {
         if cacheAdvPairing(name, pairingMode: false, pairingCode: nil, securePairingCapable: true) {
-            guard let model = discoveredModelName(name) else { return }
-            Bridge.removeDiscoveredDevice(model, name)
+            Bridge.removeDiscoveredDevice("Mentra Live", name)
         }
     }
 
@@ -7699,9 +7578,8 @@ class MentraLive: NSObject, SGCManager {
         pairingCode: String? = nil,
         securePairingCapable: Bool? = nil
     ) {
-        guard let model = discoveredModelName(name) else { return }
         Bridge.sendDiscoveredDevice(
-            model,
+            "Mentra Live",
             name,
             deviceAddress: identifier,
             rssi: rssi,
@@ -9467,37 +9345,6 @@ extension MentraLive: PhoneAudioMonitorListener {
                 micSuspendedForAudio = false
                 startMicBeat()
             }
-        }
-    }
-}
-
-/// The BES update channel's way to the link's peripheral: on the main actor, as every other use of it.
-private final class MentraLiveBesUpdateGatt: BesUpdateGatt, @unchecked Sendable {
-    private weak var live: MentraLive?
-    private let peripheral: CBPeripheral
-    private let characteristic: CBCharacteristic
-
-    init(live: MentraLive, peripheral: CBPeripheral, characteristic: CBCharacteristic) {
-        self.live = live
-        self.peripheral = peripheral
-        self.characteristic = characteristic
-    }
-
-    func queueWrite(_ frame: Data) {
-        DispatchQueue.main.async { [peripheral, characteristic] in
-            peripheral.writeValue(frame, for: characteristic, type: .withResponse)
-        }
-    }
-
-    func queueSubscription(_ enable: Bool) {
-        DispatchQueue.main.async { [peripheral, characteristic] in
-            peripheral.setNotifyValue(enable, for: characteristic)
-        }
-    }
-
-    func release(_ channel: MentraLiveBesUpdateChannel) {
-        DispatchQueue.main.async { [weak live] in
-            MainActor.assumeIsolated { live?.releaseBesUpdateChannel(channel) }
         }
     }
 }
