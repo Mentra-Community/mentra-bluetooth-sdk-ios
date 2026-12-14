@@ -15,6 +15,7 @@
 import Combine
 import CoreBluetooth
 import Foundation
+import os
 import ImageIO
 
 // MARK: - Supporting Types
@@ -1055,7 +1056,7 @@ extension MentraLive: CBCentralManagerDelegate {
             self.besUpdateChannel = nil
             self.besUpdateCharacteristic = nil
             self.clearPhysicalReadiness()
-            self.connected = false
+            self.sessionConnected = false
             self.glassesSessionId = nil // Fresh BLE session starts with no sid known
             self.streamControlVersion = 0
             self.readinessCompletedThisBleSession = false
@@ -1578,8 +1579,12 @@ class MentraLive: NSObject, SGCManager {
             DeviceStore.shared.apply("glasses", "serialNumber", "")
             DeviceStore.shared.apply("glasses", "bluetoothMacAddress", "")
             DeviceStore.shared.apply("glasses", "wifiMacAddress", "")
-            DeviceStore.shared.apply("glasses", "hotspotOtaVersion", 0)
-            DeviceStore.shared.remove("glasses", "deferredPhotosVersion")
+            // The ASG client's capabilities belong to these glasses while any link still reaches
+            // them: Bluetooth dropping alone leaves Wi-Fi, and its photos, working.
+            if !GlassesTransport.shared.routes(GlassesTransport.asg).contains(where: { $0 != GlassesTransport.bluetooth }) {
+                DeviceStore.shared.apply("glasses", "hotspotOtaVersion", 0)
+                DeviceStore.shared.remove("glasses", "deferredPhotosVersion")
+            }
         }
         connectionState = state
         pairFlow(
@@ -1587,6 +1592,7 @@ class MentraLive: NSObject, SGCManager {
             "state=\(state) gatt=\(txCharacteristic != nil) connecting=\(isConnecting) killed=\(isKilled) scanning=\(isScanning) id=\(connectedPeripheral?.identifier.uuidString ?? connectingPeripheral?.identifier.uuidString ?? "-") name=\(connectedPeripheral?.name ?? connectingPeripheral?.name ?? "-")"
         )
         DeviceStore.shared.apply("glasses", "connectionState", state)
+        updateOwnLink()
         // Drop OTA caches when fully disconnected — avoids leaking session/step state from
         // a previous pairing into the next one (would otherwise surface as wrong overall_percent
         // or stale lastBesOtaProgress on the next OTA).
@@ -1647,6 +1653,8 @@ class MentraLive: NSObject, SGCManager {
     func forget() {
         Bridge.log("LIVE: Forgetting Mentra Live glasses")
         GlassesTransport.shared.peer(nil)
+        DeviceStore.shared.apply("glasses", "transportVersion", 0)
+        GlassesTransport.reportedVersion = 0
         Self.clearSavedPeripheral()
         pairFlow("forget", "cleared_saved_peripheral")
 
@@ -1849,14 +1857,31 @@ class MentraLive: NSObject, SGCManager {
     private var centralManager: CBCentralManager?
 
     private var connectedPeripheral: CBPeripheral? {
-        didSet { _ = beginBleNotificationSession(source: connectedPeripheral) }
+        didSet {
+            _ = beginBleNotificationSession(source: connectedPeripheral)
+            updateBesUpdateAvailable()
+        }
     }
-    private var besUpdateCharacteristic: CBCharacteristic?
+    private var besUpdateCharacteristic: CBCharacteristic? {
+        didSet { updateBesUpdateAvailable() }
+    }
+    /// `besUpdateAvailable`, readable off the main actor by the transport's BES update link.
+    private nonisolated let besUpdateReady = LockedValue(false)
     /// The open BES update channel, which this link routes its callbacks to.
     private var besUpdateChannel: MentraLiveBesUpdateChannel?
 
     /// The BES update channel: the BES's own update service on this link. One at a time; the
     /// caller opens it (`open()` blocks) and closes it off the main thread.
+    /// Whether the BES update channel can open now: glasses connected that offer it. Any thread.
+    nonisolated var besUpdateAvailable: Bool {
+        besUpdateReady.get()
+    }
+
+    private func updateBesUpdateAvailable() {
+        let available = connectedPeripheral != nil && besUpdateCharacteristic != nil
+        besUpdateReady.swap(available)
+    }
+
     func attachBesUpdateChannel() throws -> MentraLiveBesUpdateChannel {
         guard let peripheral = connectedPeripheral else {
             throw BesUpdateChannelError(message: "No Mentra Live glasses are connected")
@@ -2004,16 +2029,35 @@ class MentraLive: NSObject, SGCManager {
 
     private var fullyBooted: Bool {
         get { DeviceStore.shared.get("glasses", "fullyBooted") as? Bool ?? false }
-        set { DeviceStore.shared.apply("glasses", "fullyBooted", newValue) }
+        set {
+            DeviceStore.shared.apply("glasses", "fullyBooted", newValue)
+            updateOwnLink()
+        }
     }
 
-    private var connected: Bool {
-        get { DeviceStore.shared.get("glasses", "connected") as? Bool ?? false }
-        set { DeviceStore.shared.apply("glasses", "connected", newValue) }
+    /// This Bluetooth session reached ready, and hasn't ended since.
+    private var sessionConnected = false {
+        didSet { publishConnected() }
+    }
+
+    /// Whether this Bluetooth session carries messages to the ASG client of glasses that don't
+    /// serve the transport (Mentra Live), readable off the main actor by the transport.
+    private nonisolated let ownLinkState = LockedValue(false)
+
+    private func updateOwnLink() {
+        let ready = connectionState == ConnTypes.CONNECTED && fullyBooted
+        ownLinkState.swap(ready)
+    }
+
+    /// The glasses are connected while this Bluetooth session is ready, or while the glasses
+    /// transport reaches them over any link, as Wi-Fi does after Bluetooth dropped.
+    private func publishConnected() {
+        if isKilled { return }
+        DeviceStore.shared.apply("glasses", "connected", sessionConnected || GlassesTransport.shared.reachable())
     }
 
     private func clearPhysicalReadiness() {
-        let readinessWasPending = connected && !fullyBooted
+        let readinessWasPending = sessionConnected && !fullyBooted
         fullyBooted = false
         if readinessWasPending {
             // Logical ASG readiness already emitted false without disconnecting.
@@ -2074,8 +2118,19 @@ class MentraLive: NSObject, SGCManager {
         // Mentra Live 2's ASG client speaks the glasses transport; its Bluetooth link is the
         // message channel. Mentra Live keeps its own path, so it serves nothing.
         let transport = GlassesTransport.shared
-        transport.served = { [weak self] in self?.isMentraLive2 ?? false }
-        transport.setLinks(GlassesTransport.asg, [transportBluetoothLink])
+        transport.served = { [weak self] in
+            GlassesTransport.glassesServe(liveTwoConnected: self?.isMentraLive2 ?? false,
+                                          transportVersion: GlassesTransport.reportedVersion)
+        }
+        transport.setLinks(GlassesTransport.asg, [transportBluetoothLink, TransportWifiLink.shared])
+        transport.ownLinkReady = { [ownLinkState] in ownLinkState.get() }
+        // The glasses count as connected while any link reaches them, Wi-Fi alone included.
+        transport.setReachabilityListener { [weak self] in
+            DispatchQueue.main.async { self?.publishConnected() }
+        }
+        // Files to the ASG client go over Wi-Fi; the BES firmware over the BES update channel.
+        transport.setFileLinks(GlassesTransport.asg, [TransportWifiLink.shared])
+        transport.setFileLinks(GlassesTransport.besUpdater, [BesUpdateFileLink(glasses: self)])
         transport.setListener { [weak self] _, message, _ in
             guard let data = try? JSONSerialization.data(withJSONObject: message) else { return }
             let json = String(decoding: data, as: UTF8.self)
@@ -2245,7 +2300,7 @@ class MentraLive: NSObject, SGCManager {
         // cancelPeripheralConnection, and is ignored once connectedPeripheral is nil.
         isConnecting = false
         clearPhysicalReadiness()
-        connected = false
+        sessionConnected = false
         glassesSessionId = nil
         streamControlVersion = 0
         readinessCompletedThisBleSession = false
@@ -4549,6 +4604,8 @@ class MentraLive: NSObject, SGCManager {
                     // transport's Wi-Fi link goes on to the same glasses. The next version_info
                     // replaces it.
                     DeviceStore.shared.apply("glasses", "transportVersion", capabilities.transport)
+                    GlassesTransport.reportedVersion = capabilities.transport
+                    TransportWifiLink.shared.refresh()
                 }
                 if let bluetoothMacAddress = nonEmptyStringValue(fields, "bt_mac_address") {
                     recordWifiAdbPeerIdentity(bluetoothMacAddress)
@@ -4711,7 +4768,7 @@ class MentraLive: NSObject, SGCManager {
                 // SOC is still booting
                 if readyResponse == 0 {
                     Bridge.log("LIVE: K900 SOC not ready (ready=0)")
-                    DeviceStore.shared.apply("glasses", "fullyBooted", false)
+                    fullyBooted = false
                     Bridge.sendTypedMessage("glasses_not_ready", body: [:])
 
                     // Check for low battery during pairing
@@ -5526,7 +5583,7 @@ class MentraLive: NSObject, SGCManager {
         // Publish audioSetup before readiness so the ready update never carries a stale idle.
         refreshAudioSetup(trigger: "session_ready", sessionReady: true)
         fullyBooted = true
-        connected = true
+        sessionConnected = true
         updateConnectionState(ConnTypes.CONNECTED)
     }
 
@@ -7060,7 +7117,7 @@ class MentraLive: NSObject, SGCManager {
 
     /// One request to Mentra Live 2's update handlers; they answer with `update_status`.
     func sendUpdateRequest(_ request: String) -> Bool {
-        guard connected, let data = request.data(using: .utf8),
+        guard GlassesTransport.shared.reachable(), let data = request.data(using: .utf8),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else { return false }
         return sendJson(json, wakeUp: false, requireAck: true, bridgeLogging: true)
@@ -7097,10 +7154,11 @@ class MentraLive: NSObject, SGCManager {
         bridgeLogging: Bool
     ) -> Bool {
         let wakeUp = wakeRequested && GlassesWakeRule.wakes(jsonOriginal)
-        // Mentra Live 2: the message channel, bare, with no mId; before it opens, the GATT bootstrap
-        // (`isGattBootstrap`) goes below, also without an mId.
+        // Glasses that serve the transport (Mentra Live 2, also while Bluetooth is down and their
+        // Wi-Fi link is up): the transport or the message channel, bare, with no mId; before the
+        // channel opens, the GATT bootstrap (`isGattBootstrap`) goes below, also without an mId.
         var requireAck = requireAck
-        if isMentraLive2 {
+        if GlassesTransport.shared.served() {
             guard let bare = try? JSONSerialization.data(withJSONObject: compactWireJson(jsonOriginal)) else {
                 return false
             }
@@ -7783,7 +7841,7 @@ class MentraLive: NSObject, SGCManager {
 
         readinessCheckCounter = 0
         clearPhysicalReadiness()
-        connected = false
+        sessionConnected = false
         glassesSessionId = nil
         streamControlVersion = 0
 
@@ -8373,6 +8431,7 @@ extension MentraLive {
         // Emit the existing connected-but-not-ready status without invoking the
         // physical-disconnect side effects of DeviceStore.apply(fullyBooted: false).
         DeviceStore.shared.set("glasses", "fullyBooted", false)
+        updateOwnLink()
         sendPhoneReady(reason: "glasses session changed")
         Bridge.sendTypedMessage(
             "glasses_session_changed",
@@ -8734,7 +8793,7 @@ extension MentraLive {
         glassesMediaVolumeGetCompletion = completion
         glassesMediaVolumeLock.unlock()
 
-        guard connectionState == ConnTypes.CONNECTED, fullyBooted else {
+        guard GlassesTransport.shared.reachable() else {
             failPendingGlassesVolumeGet(
                 NSError(
                     domain: "MentraLive",
@@ -8775,7 +8834,7 @@ extension MentraLive {
         glassesMediaVolumeSetCompletion = completion
         glassesMediaVolumeLock.unlock()
 
-        guard connectionState == ConnTypes.CONNECTED, fullyBooted else {
+        guard GlassesTransport.shared.reachable() else {
             failPendingGlassesVolumeSet(
                 NSError(
                     domain: "MentraLive",
@@ -8913,7 +8972,7 @@ extension MentraLive {
         offDurationMs: Int,
         count: Int
     ) {
-        guard connectionState == ConnTypes.CONNECTED, fullyBooted else {
+        guard GlassesTransport.shared.reachable() else {
             Bridge.log("LIVE: Cannot handle RGB LED control - glasses not connected")
             Bridge.sendRgbLedControlResponse(
                 requestId: requestId, success: false, error: "glasses_not_connected"
@@ -9394,7 +9453,7 @@ extension MentraLive {
     func sendButtonVideoRecordingSettings(requestId: String?, width: Int, height: Int, fps: Int) {
         Bridge.log("Sending button video recording settings: \(width)x\(height)@\(fps)fps")
 
-        guard connectionState == ConnTypes.CONNECTED else {
+        guard GlassesTransport.shared.reachable() else {
             Bridge.log("Cannot send button video recording settings - not connected")
             return
         }
@@ -9421,7 +9480,7 @@ extension MentraLive {
     func sendButtonMaxRecordingTime(requestId: String?, minutes maxTime: Int) {
         Bridge.log("Sending button max recording time: \(maxTime) minutes")
 
-        guard connectionState == ConnTypes.CONNECTED else {
+        guard GlassesTransport.shared.reachable() else {
             Bridge.log("Cannot send button max recording time - not connected")
             return
         }
@@ -9512,7 +9571,7 @@ extension MentraLive {
         }
         Bridge.log("Sending button photo setting: \(details)")
 
-        guard connectionState == ConnTypes.CONNECTED else {
+        guard GlassesTransport.shared.reachable() else {
             Bridge.log("Cannot send button photo settings - not connected")
             return
         }
@@ -9572,7 +9631,7 @@ extension MentraLive {
     func sendCameraFovSetting(requestId: String?, fov: Int, roiPosition: Int) {
         Bridge.log("Sending camera FOV setting: fov=\(fov), roiPosition=\(roiPosition)")
 
-        guard connectionState == ConnTypes.CONNECTED else {
+        guard GlassesTransport.shared.reachable() else {
             Bridge.log("Cannot send camera FOV setting - not connected")
             return
         }
@@ -9626,7 +9685,7 @@ extension MentraLive {
     func sendCameraTuningConfig(requestId: String?, anrOn: Bool, gainOn: Bool) {
         Bridge.log("Sending camera tuning config: anr=\(anrOn), gain=\(gainOn)")
 
-        guard connectionState == ConnTypes.CONNECTED else {
+        guard GlassesTransport.shared.reachable() else {
             Bridge.log("Cannot send camera tuning config - not connected")
             return
         }
@@ -9663,7 +9722,7 @@ extension MentraLive {
             "Starting video recording on glasses: requestId=\(requestId), save=\(save), sound=\(sound), resolution=\(width)x\(height)@\(fps)fps, maxRecordingTimeMinutes=\(maxRecordingTimeMinutes)"
         )
 
-        guard connectionState == ConnTypes.CONNECTED else {
+        guard GlassesTransport.shared.reachable() else {
             Bridge.log("Cannot start video recording - not connected")
             return
         }
@@ -9698,7 +9757,7 @@ extension MentraLive {
     }
 
     func queryVideoRecordingStatus(requestId: String) {
-        guard connectionState == ConnTypes.CONNECTED else {
+        guard GlassesTransport.shared.reachable() else {
             Bridge.log("Cannot query video recording status - not connected")
             return
         }
@@ -9713,7 +9772,7 @@ extension MentraLive {
             "Stopping video recording on glasses: requestId=\(requestId), webhook=\((webhookUrl?.isEmpty ?? true) ? "none" : "set")"
         )
 
-        guard connectionState == ConnTypes.CONNECTED else {
+        guard GlassesTransport.shared.reachable() else {
             Bridge.log("Cannot stop video recording - not connected")
             return
         }
