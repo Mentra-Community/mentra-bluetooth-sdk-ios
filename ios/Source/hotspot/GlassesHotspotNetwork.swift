@@ -26,8 +26,6 @@ public final class GlassesHotspotNetwork {
     private var joinReply: ((Result<String, Error>) -> Void)?
     private var leaveCompletion: HotspotLeaveCompletion?
     private var interfaceMonitors: [NWPathMonitor] = []
-    /// The last default internet path logged, so only its changes are.
-    private var loggedDefaultPath: String?
     /// Wi-Fi identity learned since this join started; replaced on every join and cleared on leave.
     private var wifiIdentity = HotspotWifiIdentity()
     private var localAccess: LocalNetworkAccessRequest?
@@ -170,6 +168,50 @@ public final class GlassesHotspotNetwork {
                     }
                 }
             } else { completion(binding.address) }
+        }
+    }
+
+    public func info(completion: @escaping ([String: Any]) -> Void) {
+        queue.async {
+            var value: [String: Any] = ["available": self.localAddress != nil]
+            if let address = self.localAddress {
+                value["localIpv4"] = address
+                value["prefix"] = address.split(separator: ".").prefix(3).joined(separator: ".") + ".0/24"
+            }
+            completion(value)
+        }
+    }
+
+    public func probeGateway(completion: @escaping (Bool, String) -> Void) {
+        queue.async {
+            guard let address = self.localAddress else { completion(false, "No joined hotspot"); return }
+            let gateway = self.gatewayAddress ?? address.split(separator: ".").prefix(3).joined(separator: ".") + ".1"
+            let parameters = NWParameters.tcp
+            if ProcessInfo.processInfo.isiOSAppOnMac {
+                // The Mac route probe rejects the Wi-Fi type constraint on an otherwise
+                // usable hotspot route. Restrict this connection to the verified source IP.
+                parameters.requiredLocalEndpoint = .hostPort(host: NWEndpoint.Host(address), port: .any)
+            } else {
+                parameters.requiredInterfaceType = .wifi
+            }
+            let connection = NWConnection(host: NWEndpoint.Host(gateway), port: 8089, using: parameters)
+            var finished = false
+            let finish: (Bool, String) -> Void = { reachable, detail in
+                guard !finished else { return }
+                finished = true
+                connection.stateUpdateHandler = nil
+                connection.cancel()
+                completion(reachable, detail)
+            }
+            connection.stateUpdateHandler = { state in
+                switch state {
+                case .ready: finish(true, "\(gateway):8089")
+                case let .failed(error): finish(false, error.localizedDescription)
+                default: break
+                }
+            }
+            connection.start(queue: self.queue)
+            self.queue.asyncAfter(deadline: .now() + 3) { finish(false, "Gateway probe timed out") }
         }
     }
 
@@ -337,14 +379,9 @@ public final class GlassesHotspotNetwork {
         let monitors = [NWPathMonitor(requiredInterfaceType: .wifi), NWPathMonitor()]
         interfaceMonitors = monitors
         wifiIdentity = HotspotWifiIdentity()
-        loggedDefaultPath = nil
-        for (index, monitor) in monitors.enumerated() {
-            let isDefaultPath = index == 1
+        for monitor in monitors {
             monitor.pathUpdateHandler = { [weak self] path in
                 guard let self, gen == self.generation else { return }
-                // Which interface iOS gives the app's internet traffic while it is on this AP:
-                // cellular as intended, or the glasses' Wi-Fi, where it has no way out.
-                if isDefaultPath { self.logDefaultPath(path) }
                 self.wifiIdentity.observe(path.availableInterfaces.map {
                     HotspotInterfaceReport(name: $0.name, index: $0.index, isWifi: $0.type == .wifi)
                 })
@@ -355,25 +392,6 @@ public final class GlassesHotspotNetwork {
                 }
             }
             monitor.start(queue: queue)
-        }
-    }
-
-    private func logDefaultPath(_ path: Network.NWPath) {
-        let interface = path.availableInterfaces.first.map { "\($0.name)(\(Self.typeName($0.type)))" } ?? "none"
-        let described = "status=\(path.status) interface=\(interface) wifi=\(path.usesInterfaceType(.wifi)) " +
-            "cellular=\(path.usesInterfaceType(.cellular))"
-        guard described != loggedDefaultPath else { return }
-        loggedDefaultPath = described
-        Bridge.log("HOTSPOT_PATH default \(described)")
-    }
-
-    private static func typeName(_ type: NWInterface.InterfaceType) -> String {
-        switch type {
-        case .wifi: "wifi"
-        case .cellular: "cellular"
-        case .wiredEthernet: "ethernet"
-        case .loopback: "loopback"
-        default: "other"
         }
     }
 
