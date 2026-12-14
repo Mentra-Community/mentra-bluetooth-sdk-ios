@@ -833,30 +833,10 @@ extension MentraLive: CBCentralManagerDelegate {
             return
         }
 
-        // Manufacturer data decides the product. A name-only packet is incomplete: the model ID
-        // is in the scan response and may arrive on the next callback.
-        let discovery = MentraDiscovery.classify(
-            name: name,
-            manufacturerData: advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data
-        )
-        switch discovery.kind {
-        case .incomplete, .malformed:
-            return
-        case .unsupported:
-            pairFlow("discover", "name=\(name) unsupported-model-id=\(discovery.modelId ?? -1)")
-            Bridge.sendDiscoveredDevice(
-                DeviceTypes.UNSUPPORTED,
-                name,
-                deviceAddress: peripheral.identifier.uuidString,
-                rssi: rssi?.intValue,
-                pairingMode: false
-            )
-            return
-        case .supported, .legacy:
-            break
-        }
-
-        if discovery.kind == .supported || discovery.kind == .legacy {
+        // Check for compatible device names
+        if name == "Xy_A" || name.hasPrefix("XyBLE_") || name.hasPrefix("MENTRA_LIVE_BLE")
+            || name.hasPrefix("MENTRA_LIVE_BT") || name.lowercased().hasPrefix("mentra_live")
+        {
             let savedDeviceName = UserDefaults.standard.string(forKey: PREFS_DEVICE_NAME)
             let isReconnectTarget = savedDeviceName.map {
                 ConnectedDeviceMatcher.sameSavedName(.mentraLive, saved: $0, advertised: name)
@@ -873,9 +853,7 @@ extension MentraLive: CBCentralManagerDelegate {
                 return
             }
 
-            guard let model = discovery.model else { return }
-            discoveredModels[name] = model
-            let glassType = name == "Xy_A" ? "Standard" : model
+            let glassType = name == "Xy_A" ? "Standard" : "Mentra Live"
             let trailer = parseSecurePairingTrailer(advertisementData)
             // A packet without the trailer from a peripheral that just showed it is a partial
             // advertisement, not legacy firmware. Do not publish it: the scan list would show a
@@ -1006,8 +984,8 @@ extension MentraLive: CBCentralManagerDelegate {
                 // setupAudioPairing(deviceName: deviceName)
             }
 
-            // Discover services: Mentra Live's, and the BES update service Mentra Live 2 offers.
-            peripheral.discoverServices([SERVICE_UUID, BES_UPDATE_SERVICE_UUID])
+            // Discover services
+            peripheral.discoverServices([SERVICE_UUID])
         }
     }
 
@@ -1051,9 +1029,6 @@ extension MentraLive: CBCentralManagerDelegate {
             self.isConnecting = false
 
             self.connectedPeripheral = nil
-            self.besUpdateChannel?.onLinkLost()
-            self.besUpdateChannel = nil
-            self.besUpdateCharacteristic = nil
             self.clearPhysicalReadiness()
             self.connected = false
             self.glassesSessionId = nil // Fresh BLE session starts with no sid known
@@ -1067,7 +1042,7 @@ extension MentraLive: CBCentralManagerDelegate {
             self.wearTuningQueriedThisLink = false
 
             self.stopAllTimers()
-            self.closeL2capChannels()
+            self.closeL2capFileChannel()
 
             // Clean up characteristics
             let droppedBeforeService = self.rxCharacteristic == nil
@@ -1114,7 +1089,7 @@ extension MentraLive: CBCentralManagerDelegate {
             self.stopConnectionTimeout()
             self.clearPendingReconnectTracking()
             self.isConnecting = false
-            self.closeL2capChannels()
+            self.closeL2capFileChannel()
             self.connectedPeripheral = nil
             self.updateConnectionState(ConnTypes.DISCONNECTED)
 
@@ -1157,9 +1132,6 @@ extension MentraLive: CBPeripheralDelegate {
 
             guard let services = peripheral.services else { return }
 
-            for service in services where service.uuid == BES_UPDATE_SERVICE_UUID {
-                peripheral.discoverCharacteristics([BES_UPDATE_CHAR_UUID], for: service)
-            }
             for service in services where service.uuid == SERVICE_UUID {
                 Bridge.log("LIVE: Found UART service, discovering characteristics...")
                 peripheral.discoverCharacteristics(
@@ -1185,12 +1157,6 @@ extension MentraLive: CBPeripheralDelegate {
             }
 
             guard let characteristics = service.characteristics else { return }
-
-            // The BES update service is optional and sets nothing else up.
-            if service.uuid == BES_UPDATE_SERVICE_UUID {
-                self.besUpdateCharacteristic = characteristics.first { $0.uuid == self.BES_UPDATE_CHAR_UUID }
-                return
-            }
 
             for characteristic in characteristics {
                 // Log characteristic properties for debugging
@@ -1288,18 +1254,12 @@ extension MentraLive: CBPeripheralDelegate {
         let errorDescription = error?.localizedDescription
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            let psm = self.l2capOpeningPsm
-            self.l2capOpeningPsm = nil
-            defer { self.openNextL2capChannel() }
+            self.l2capFileChannelOpening = false
 
             if let errorDescription {
                 Bridge.log(
-                    "LIVE: L2CAP \(psm.map { String(format: "0x%02X", $0) } ?? "?"): unavailable, staying on GATT (\(errorDescription))"
+                    "LIVE: L2CAP: unavailable, staying on GATT (\(errorDescription))"
                 )
-                if psm != nil, psm != self.L2CAP_FILE_PSM {
-                    self.finishHeldMessages(sent: false)
-                    self.reopenMessageChannelLater()
-                }
                 return
             }
             guard peripheral === self.connectedPeripheral, let channel else {
@@ -1307,11 +1267,7 @@ extension MentraLive: CBPeripheralDelegate {
                 return
             }
 
-            if channel.psm == self.L2CAP_FILE_PSM {
-                self.attachL2capFileChannel(channel)
-            } else {
-                self.attachMessageChannel(channel)
-            }
+            self.attachL2capFileChannel(channel)
         }
     }
 
@@ -1352,11 +1308,6 @@ extension MentraLive: CBPeripheralDelegate {
             // }
             // Bridge.log("Thread-\(threadId): 🔍 Processing received data - \(data.count) bytes")
 
-            if uuid == BES_UPDATE_CHAR_UUID {
-                self.besUpdateChannel?.onNotification(data)
-                return
-            }
-
             // Handle LC3 audio data separately (dedicated characteristic for LC3-capable devices)
             if uuid == LC3_READ_UUID && self.supportsLC3Audio {
                 // Bridge.log("LIVE: Received data on LC3_READ characteristic (audio input)")
@@ -1369,14 +1320,9 @@ extension MentraLive: CBPeripheralDelegate {
         }
     }
 
-    nonisolated func peripheral(_: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
+    nonisolated func peripheral(_: CBPeripheral, didWriteValueFor _: CBCharacteristic, error: Error?) {
         let errorDescription = error?.localizedDescription
-        let uuid = characteristic.uuid
         DispatchQueue.main.async { [weak self] in
-            if uuid == self?.BES_UPDATE_CHAR_UUID {
-                self?.besUpdateChannel?.onWritten(errorDescription.map { BesUpdateChannelError(message: $0) })
-                return
-            }
             if let errorDescription {
                 Bridge.log("LIVE: Error writing characteristic: \(errorDescription)")
                 self?.logBleWriteTrace("write_callback", self?.pending?.trace, extra: [
@@ -1399,10 +1345,6 @@ extension MentraLive: CBPeripheralDelegate {
         let notifyError = error
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            if uuid == self.BES_UPDATE_CHAR_UUID {
-                self.besUpdateChannel?.onSubscribed(errorDescription.map { BesUpdateChannelError(message: $0) })
-                return
-            }
             if let errorDescription {
                 Bridge.log("LIVE: Error updating notification state: \(errorDescription)")
                 // Insufficient authentication/encryption on the RX subscribe is the glasses
@@ -1727,24 +1669,10 @@ class MentraLive: NSObject, SGCManager {
     private let FILE_READ_UUID = CBUUID(string: "000072FF-0000-1000-8000-00805f9b34fb")
     private let FILE_WRITE_UUID = CBUUID(string: "000073FF-0000-1000-8000-00805f9b34fb")
     private let L2CAP_FILE_PSM: CBL2CAPPSM = 0x00C9
-    // Mentra Live 2's message channel: a BES that offers it says so with `msg_coc` (its largest
-    // message) and `msg_psm` in sr_bcap and wire_caps. A message is [length u16 LE][type][payload]
-    // in the channel's byte stream, the payload bare JSON: 0x50 to or from the BES itself, 0x30 to
-    // or from the ASG client. No {"C":…} envelope, chunking, pacing, mId or msg_ack on it. On
-    // Mentra Live 2 it is the only way messages go once open; before, the BES's own commands and
-    // phone_ready go on GATT, the bootstrap that gets sr_bcap. Mentra Live keeps GATT, unchanged.
-    private let L2CAP_MESSAGE_PSM: CBL2CAPPSM = 0x00CB
-    // Typed messages the BES reads itself: on the message channel they go as its own (0x50).
-    private static let besTypedCommands: Set<String> = ["phone_hello", "pair_select", "unpair"]
-    // How long a Mentra Live 2 message waits for the message channel to open.
-    private static let messageChannelWaitSeconds: TimeInterval = 10
 
     // LC3 Audio UUIDs (for K901+ devices with microphone support)
     private let LC3_READ_UUID = CBUUID(string: "6E400002-B5A3-F393-E0A9-E50E24DCCA9E")
     private let LC3_WRITE_UUID = CBUUID(string: "6E400003-B5A3-F393-E0A9-E50E24DCCA9E")
-    // The BES's own update service: the BES update channel, which ends at the BES.
-    private let BES_UPDATE_SERVICE_UUID = CBUUID(string: "66666666-6666-6666-6666-666666666666")
-    private let BES_UPDATE_CHAR_UUID = CBUUID(string: "77777777-7777-7777-7777-777777777777")
 
     private let FILE_SAVE_DIR = "MentraLive_Images"
 
@@ -1786,19 +1714,7 @@ class MentraLive: NSObject, SGCManager {
     var incidentRelayClock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     private var l2capFileChannel: MentraLiveL2capChannel?
     private var l2capFileChannelId: UUID?
-    /// Mentra Live 2's message channel, while the BES offers it; nil on Mentra Live.
-    private var messageChannel: MentraLiveL2capChannel?
-    private var messageChannelId: UUID?
-    /// The BES's `msg_coc`: the largest message (type and payload) its message channel takes.
-    private var messageChannelMax = 0
-    /// When the message channel opens again after the glasses close it.
-    private var messageChannelReopen = MessageChannelReopen()
-    // CoreBluetooth's didOpen doesn't say which PSM failed, so one channel opens at a time.
-    private var l2capOpeningPsm: CBL2CAPPSM?
-    /// Mentra Live 2 messages waiting for the message channel to open, with their delivery ids.
-    private var heldMessages: [(id: String, type: UInt8, payload: Data)] = []
-    private var heldMessageCounter = 0
-    private var l2capPendingPsms: [CBL2CAPPSM] = []
+    private var l2capFileChannelOpening = false
     private var rgbLedAuthorityClaimed = false
 
     // LC3 Audio properties
@@ -1856,36 +1772,6 @@ class MentraLive: NSObject, SGCManager {
     private var connectedPeripheral: CBPeripheral? {
         didSet { _ = beginBleNotificationSession(source: connectedPeripheral) }
     }
-    private var besUpdateCharacteristic: CBCharacteristic?
-    /// The open BES update channel, which this link routes its callbacks to.
-    private var besUpdateChannel: MentraLiveBesUpdateChannel?
-
-    /// The BES update channel: the BES's own update service on this link. One at a time; the
-    /// caller opens it (`open()` blocks) and closes it off the main thread.
-    func attachBesUpdateChannel() throws -> MentraLiveBesUpdateChannel {
-        guard let peripheral = connectedPeripheral else {
-            throw BesUpdateChannelError(message: "No Mentra Live glasses are connected")
-        }
-        guard let characteristic = besUpdateCharacteristic else {
-            throw BesUpdateChannelError(message: "These glasses do not offer the BES update service (6666/7777)")
-        }
-        guard besUpdateChannel == nil else {
-            throw BesUpdateChannelError(message: "The BES update channel is already open")
-        }
-        // An acknowledged single write is ATT MTU - 3, as an unacknowledged one is; a larger one
-        // would become a long write.
-        let channel = MentraLiveBesUpdateChannel(
-            gatt: MentraLiveBesUpdateGatt(live: self, peripheral: peripheral, characteristic: characteristic),
-            maxWriteSize: peripheral.maximumWriteValueLength(for: .withoutResponse)
-        )
-        besUpdateChannel = channel
-        return channel
-    }
-
-    fileprivate func releaseBesUpdateChannel(_ channel: MentraLiveBesUpdateChannel) {
-        if besUpdateChannel === channel { besUpdateChannel = nil }
-    }
-
     /// Peripheral for the in-flight connect; used to ignore stale disconnect/fail callbacks.
     private var connectingPeripheral: CBPeripheral?
     private var txCharacteristic: CBCharacteristic?
@@ -2120,28 +2006,6 @@ class MentraLive: NSObject, SGCManager {
     /// connected / scan replay) must not drop these flags: omitting them makes a
     /// secure idle unit look like pairable legacy firmware.
     private var discoveredAdvPairing = [String: CachedAdvPairing]()
-    /// Mentra Live or Mentra Live 2 for each name this scan saw, from the advertisement's model ID.
-    private var discoveredModels = [String: String]()
-
-    /// Bonded-device and reconnect recovery, when no advertisement is available. Nil is not Mentra Live.
-    nonisolated static func modelForName(_ name: String?) -> String? {
-        MentraDiscovery.knownNameModel(name)
-    }
-
-    /// Model ID wins over the name. A nil ID is the no-advertisement recovery in `modelForName`,
-    /// not a scan-response packet: scan classification is `MentraDiscovery`.
-    nonisolated static func modelForAdvertisement(modelId: Int?, name: String?) -> String? {
-        guard let modelId else { return modelForName(name) }
-        switch modelId {
-        case MentraLivePairingAdvertisement.modelIdLive: return DeviceTypes.LIVE
-        case MentraLivePairingAdvertisement.modelIdLive2: return DeviceTypes.LIVE_2
-        default: return nil
-        }
-    }
-
-    private func discoveredModelName(_ name: String) -> String? {
-        discoveredModels[name] ?? Self.modelForName(name)
-    }
 
     private struct CachedAdvPairing: Equatable {
         let pairingMode: Bool
@@ -2249,7 +2113,7 @@ class MentraLive: NSObject, SGCManager {
         wearTuningQueriedThisLink = false
         resetSecurePairingSession()
         stopAllTimers()
-        closeL2capChannels()
+        closeL2capFileChannel()
         txCharacteristic = nil
         rxCharacteristic = nil
         updateConnectionState(ConnTypes.DISCONNECTED)
@@ -3581,27 +3445,12 @@ class MentraLive: NSObject, SGCManager {
     /// controls, so BES owns those link updates when this channel is established.
     /// Any open failure leaves FILE_READ GATT notifications active as the fallback.
     private func openL2capFileChannel() {
-        guard l2capFileChannel == nil else { return }
-        openL2capChannel(L2CAP_FILE_PSM)
-    }
+        guard !l2capFileChannelOpening, l2capFileChannel == nil else { return }
+        guard let peripheral = connectedPeripheral else { return }
 
-    /// Opens the channel on `psm` once no other open is in flight.
-    private func openL2capChannel(_ psm: CBL2CAPPSM) {
-        guard connectedPeripheral != nil, l2capOpeningPsm != psm, !l2capPendingPsms.contains(psm) else { return }
-        l2capPendingPsms.append(psm)
-        openNextL2capChannel()
-    }
-
-    private func openNextL2capChannel() {
-        guard l2capOpeningPsm == nil, !l2capPendingPsms.isEmpty else { return }
-        let psm = l2capPendingPsms.removeFirst()
-        guard let peripheral = connectedPeripheral else {
-            l2capPendingPsms = []
-            return
-        }
-        l2capOpeningPsm = psm
-        Bridge.log("LIVE: L2CAP: opening PSM \(String(format: "0x%02X", psm))")
-        peripheral.openL2CAPChannel(psm)
+        l2capFileChannelOpening = true
+        Bridge.log("LIVE: L2CAP: opening file channel (PSM 0xC9)")
+        peripheral.openL2CAPChannel(L2CAP_FILE_PSM)
     }
 
     private func attachL2capFileChannel(_ channel: CBL2CAPChannel) {
@@ -3610,18 +3459,16 @@ class MentraLive: NSObject, SGCManager {
         guard let peer = connectedPeripheral, let token = notificationIngress.capture(peer) else { return }
         let channelId = UUID()
         l2capFileChannelId = channelId
-        let frames = K900FileFrameAssembler { [weak self] frame in
-            // The reader thread keeps draining the stream (and returning CoC credits)
-            // while the existing transfer state remains serialized on the main actor.
-            DispatchQueue.main.async {
-                guard let self, self.l2capFileChannelId == channelId else { return }
-                self.receiveBleNotification(frame, token: token)
-            }
-        }
         let reader = MentraLiveL2capChannel(
-            name: "file",
             channel: channel,
-            onBytes: frames.add,
+            onFileFrame: { [weak self] frame in
+                // The reader thread keeps draining the stream (and returning CoC credits)
+                // while the existing transfer state remains serialized on the main actor.
+                DispatchQueue.main.async {
+                    guard let self, self.l2capFileChannelId == channelId else { return }
+                    self.receiveBleNotification(frame, token: token)
+                }
+            },
             onClose: { [weak self] in
                 DispatchQueue.main.async {
                     guard let self, self.l2capFileChannelId == channelId else { return }
@@ -3637,172 +3484,11 @@ class MentraLive: NSObject, SGCManager {
     }
 
     private func closeL2capFileChannel() {
+        l2capFileChannelOpening = false
         l2capFileChannelId = nil
         let reader = l2capFileChannel
         l2capFileChannel = nil
         reader?.close()
-    }
-
-    /// Closes every L2CAP channel and forgets opens not yet done (the link went down).
-    private func closeL2capChannels() {
-        l2capOpeningPsm = nil
-        l2capPendingPsms = []
-        closeL2capFileChannel()
-        messageChannelId = nil
-        let channel = messageChannel
-        messageChannel = nil
-        channel?.close()
-        messageChannelMax = 0
-        messageChannelReopen.reset()
-        finishHeldMessages(sent: false)
-    }
-
-    /// The message channel closed, or didn't open, with GATT up: open it again later.
-    private func reopenMessageChannelLater() {
-        guard connectedPeripheral != nil, messageChannel == nil, let delayMs = messageChannelReopen.closed() else { return }
-        Bridge.log("LIVE: L2CAP message: channel closed; opening it again in \(delayMs) ms")
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delayMs)) { [weak self] in
-            guard let self, self.connectedPeripheral != nil, self.messageChannel == nil,
-                  let offer = self.messageChannelReopen.offer else { return }
-            self.openMessageChannelIfOffered(offer)
-        }
-    }
-
-    // MARK: - L2CAP message channel (Mentra Live 2)
-
-    /// Opens Mentra Live 2's message channel once its BES offers it (`caps` carries `msg_coc`).
-    /// Until it is open, the GATT bootstrap goes on GATT and other messages wait for it.
-    private func openMessageChannelIfOffered(_ caps: [String: Any]) {
-        guard let maxMessage = (caps["msg_coc"] as? NSNumber)?.intValue, maxMessage > 0 else { return }
-        messageChannelReopen.offered(caps)
-        guard messageChannel == nil else { return }
-        messageChannelMax = maxMessage
-        let psm = (caps["msg_psm"] as? NSNumber).map { CBL2CAPPSM($0.uint16Value) } ?? L2CAP_MESSAGE_PSM
-        openL2capChannel(psm)
-    }
-
-    private func attachMessageChannel(_ channel: CBL2CAPChannel) {
-        let old = messageChannel
-        messageChannel = nil
-        old?.close()
-
-        let channelId = UUID()
-        messageChannelId = channelId
-        let reader = MessageReader(maxMessage: messageChannelMax) { [weak self] type, payload in
-            DispatchQueue.main.async {
-                guard let self, self.messageChannelId == channelId else { return }
-                self.processChannelMessage(type: type, payload: payload)
-            }
-        }
-        var opened: MentraLiveL2capChannel?
-        opened = MentraLiveL2capChannel(
-            name: "message",
-            channel: channel,
-            onBytes: { bytes in
-                if !reader.add(bytes) { opened?.close() }
-            },
-            onClose: { [weak self] in
-                DispatchQueue.main.async {
-                    guard let self, self.messageChannelId == channelId else { return }
-                    self.messageChannel = nil
-                    self.messageChannelId = nil
-                    opened = nil
-                    self.finishHeldMessages(sent: false)
-                    Bridge.log("LIVE: L2CAP message: channel closed")
-                    // GATT may still be up: then it opens again by itself (an offer meanwhile
-                    // found this one still here).
-                    self.reopenMessageChannelLater()
-                }
-            }
-        )
-        messageChannel = opened
-        messageChannelReopen.opened()
-        opened?.start()
-        Bridge.log("LIVE: L2CAP message: channel open (largest message \(messageChannelMax) B)")
-        // What waited for the channel goes out, in order.
-        let held = heldMessages
-        heldMessages = []
-        for message in held {
-            finishDelivery(message.id, delivered: sendChannelMessage(type: message.type, payload: message.payload))
-        }
-    }
-
-    /// Whether messages go over Mentra Live 2's message channel now.
-    private var messageChannelUp: Bool { messageChannel != nil }
-
-    /// One message on Mentra Live 2's message channel; false when it is closed or can't take it.
-    private func sendChannelMessage(type: UInt8, payload: Data) -> Bool {
-        guard let channel = messageChannel,
-              let bytes = MessageFraming.encode(type: type, payload: payload, maxMessage: messageChannelMax)
-        else { return false }
-        return channel.send(bytes)
-    }
-
-    /// A message from Mentra Live 2's message channel, handed to the same path as a GATT
-    /// notification carrying it: JSON (the BES's own 0x50 and the ASG client's 0x30) to the JSON
-    /// handler, other types as the K900 frames GATT carries them in.
-    private func processChannelMessage(type: UInt8, payload: Data) {
-        guard !payload.isEmpty else { return }
-        if type == MessageFraming.typeBes || type == K900ProtocolUtils.CMD_TYPE_STRING {
-            if let json = String(data: payload, encoding: .utf8) { processJsonMessage(json) }
-            return
-        }
-        guard let frame = packDataToK900(payload, cmdType: type, littleEndian: peerK900Le) else { return }
-        processReceivedData(frame)
-    }
-
-    /// Mentra Live 2 (MentraLive2_…), or a BES that offers the message channel.
-    private var isMentraLive2: Bool {
-        messageChannelMax > 0 || connectedPeripheral?.name?.lowercased().hasPrefix("mentralive2_") == true
-    }
-
-    /// The BES's own commands and phone_ready while the message channel is closed: they go on GATT.
-    private func isGattBootstrap(type: UInt8, payload: Data) -> Bool {
-        MessageFraming.isGattBootstrap(type: type, payload: payload, channelUp: messageChannelUp)
-    }
-
-    /// One Mentra Live 2 message on the message channel, or held until it opens; its delivery is
-    /// what `afterQueuedMessagesDelivered` reports. False when it is over the BES's `msg_coc` (no
-    /// chunking: a bigger message is the transport's to send over Wi-Fi) or the channel refused it.
-    private func sendOrHoldOnMessageChannel(type: UInt8, payload: Data) -> Bool {
-        let max = messageChannelMax
-        if max > 0, payload.count + 1 > max {
-            Bridge.log("LIVE: L2CAP message: \(payload.count) B is over the BES's \(max) B, refused")
-            return false
-        }
-        heldMessageCounter += 1
-        let id = "channel-\(heldMessageCounter)"
-        lastTrackedMessageId = id
-        lastTrackedDelivered = nil
-        if messageChannelUp {
-            let sent = sendChannelMessage(type: type, payload: payload)
-            finishDelivery(id, delivered: sent)
-            return sent
-        }
-        heldMessages.append((id, type, payload))
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.messageChannelWaitSeconds) { [weak self] in
-            self?.finishHeldMessages(sent: false, only: id)
-        }
-        return true
-    }
-
-    /// Held messages leave the wait without going out: the channel didn't open in time, or closed.
-    private func finishHeldMessages(sent: Bool, only id: String? = nil) {
-        let finished = heldMessages.filter { id == nil || $0.id == id }
-        guard !finished.isEmpty else { return }
-        heldMessages.removeAll { id == nil || $0.id == id }
-        finished.forEach { finishDelivery($0.id, delivered: sent) }
-        Bridge.log("LIVE: L2CAP message: \(finished.count) message(s) not sent, the channel didn't open")
-    }
-
-    /// The bare message a K900 string frame from the GATT path carries, and its type; nil if none.
-    private func channelMessageForFrame(_ frame: Data) -> (type: UInt8, payload: Data)? {
-        guard let detected = k900DetectStringLength([UInt8](frame)), detected.length + 7 <= frame.count
-        else { return nil }
-        let start = frame.startIndex + 5
-        return MessageFraming.fromEnvelope(
-            frame.subdata(in: start ..< start + detected.length), besTypedCommands: Self.besTypedCommands
-        )
     }
 
     // MARK: - Data Processing
@@ -3956,22 +3642,6 @@ class MentraLive: NSObject, SGCManager {
         }
 
         switch type {
-        case "transport", "transport_ack":
-            // The glasses transport's frames, for @mentra/bluetooth-sdk/transport.
-            if let data = try? JSONSerialization.data(withJSONObject: json),
-               let frame = String(data: data, encoding: .utf8)
-            {
-                Bridge.sendTypedMessage("transport_frame", body: ["frame": frame])
-            }
-            return
-        case "update_status":
-            // Mentra Live 2's update handlers, for the phone's update coordinator.
-            if let data = try? JSONSerialization.data(withJSONObject: json),
-               let status = String(data: data, encoding: .utf8)
-            {
-                Bridge.sendTypedMessage("update_status", body: ["status": status])
-            }
-            return
         case "hotspot_keepalive":
             // Sent every few seconds while the glasses hotspot is up. Receiving it is the whole
             // point: each BLE notification lets iOS run this app a little longer, so a gallery or
@@ -4645,8 +4315,6 @@ class MentraLive: NSObject, SGCManager {
         }
 
         switch command {
-        case "sr_bcap":
-            openMessageChannelIfOffered(k900ParseBody(json["B"]) ?? json)
         case "sr_ancs":
             if let body = k900ParseBody(json["B"]) {
                 processAncsRelay(body)
@@ -4821,9 +4489,6 @@ class MentraLive: NSObject, SGCManager {
                     besOtaHeartbeatSuppressedUntil =
                         ProcessInfo.processInfo.systemUptime + BES_OTA_HEARTBEAT_LEASE_SEC
                 }
-                // Mentra Live 2: the phone burns the BES over GATT and that leg ends on the
-                // burn's own result, so the BES's report is not an update status.
-                if isMentraLive2 { break }
                 if succeeded {
                     besOtaProgressVal = 100
                 } else if failed {
@@ -6601,20 +6266,6 @@ class MentraLive: NSObject, SGCManager {
             guard currentWifiAdbAdmission(admission) else { admission.refused = true; onDequeued?(); return }
             admission.queued += 1
         }
-        // Mentra Live 2: a K900 string frame (a BES command, or a message) goes on the message
-        // channel; only the GATT bootstrap (`isGattBootstrap`) goes on, and other frames come only from it.
-        if isMentraLive2, data.count >= 7, data[data.startIndex + 2] == K900ProtocolUtils.CMD_TYPE_STRING {
-            let routed = channelMessageForFrame(data)
-            if routed.map({ !isGattBootstrap(type: $0.type, payload: $0.payload) }) ?? true {
-                if let routed {
-                    _ = sendOrHoldOnMessageChannel(type: routed.type, payload: routed.payload)
-                } else {
-                    Bridge.log("LIVE: L2CAP message: a frame Mentra Live 2 can't take, dropped")
-                }
-                onDequeued?()
-                return
-            }
-        }
         let significantQueueSize = SIGNIFICANT_BLE_TRACE_QUEUE_SIZE
         // Insert synchronously on MainActor so fragments and dependent commands retain call order.
         let queueSize = commandQueue.enqueue(PendingMessage(
@@ -7019,20 +6670,6 @@ class MentraLive: NSObject, SGCManager {
         return true
     }
 
-    /// Sends one frame of the glasses transport (`@mentra/bluetooth-sdk/transport`) on this
-    /// link's message path. False when no glasses are connected.
-    func sendTransportFrame(_ frame: String) -> Bool {
-        guard connected, let data = frame.data(using: .utf8),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else { return false }
-        return sendJson(json, wakeUp: false, requireAck: true, bridgeLogging: true)
-    }
-
-    /// One request to Mentra Live 2's update handlers; they answer with `update_status`.
-    func sendUpdateRequest(_ request: String) -> Bool {
-        sendTransportFrame(request)
-    }
-
     /// Sends with wakeup as `GlassesWakeRule` decides for the message.
     func sendJson(
         _ jsonOriginal: [String: Any],
@@ -7064,20 +6701,6 @@ class MentraLive: NSObject, SGCManager {
         bridgeLogging: Bool
     ) -> Bool {
         let wakeUp = wakeRequested && GlassesWakeRule.wakes(jsonOriginal)
-        // Mentra Live 2: the message channel, bare, with no mId; before it opens, the GATT bootstrap
-        // (`isGattBootstrap`) goes below, also without an mId.
-        var requireAck = requireAck
-        if isMentraLive2 {
-            guard let bare = try? JSONSerialization.data(withJSONObject: compactWireJson(jsonOriginal)) else {
-                return false
-            }
-            let type = Self.besTypedCommands.contains(jsonOriginal["type"] as? String ?? "")
-                ? MessageFraming.typeBes : MessageFraming.typeAsg
-            if !isGattBootstrap(type: type, payload: bare) {
-                return sendOrHoldOnMessageChannel(type: type, payload: bare)
-            }
-            requireAck = false
-        }
         do {
             var json = jsonOriginal
             var messageId: Int64 = -1
@@ -7927,8 +7550,7 @@ class MentraLive: NSObject, SGCManager {
     /// next pairable advertisement lists them again.
     private func unlistNotPairable(_ name: String) {
         if cacheAdvPairing(name, pairingMode: false, pairingCode: nil, securePairingCapable: true) {
-            guard let model = discoveredModelName(name) else { return }
-            Bridge.removeDiscoveredDevice(model, name)
+            Bridge.removeDiscoveredDevice("Mentra Live", name)
         }
     }
 
@@ -7956,9 +7578,8 @@ class MentraLive: NSObject, SGCManager {
         pairingCode: String? = nil,
         securePairingCapable: Bool? = nil
     ) {
-        guard let model = discoveredModelName(name) else { return }
         Bridge.sendDiscoveredDevice(
-            model,
+            "Mentra Live",
             name,
             deviceAddress: identifier,
             rssi: rssi,
@@ -8080,7 +7701,7 @@ class MentraLive: NSObject, SGCManager {
         resetReadinessExchange()
         commandQueue.removeAll() // stale writes die with the session
         failQueuedDeliveries()
-        closeL2capChannels()
+        closeL2capFileChannel()
 
         // Disconnect BLE
         cancelPendingReconnect(reason: "destroy")
@@ -8347,7 +7968,6 @@ extension MentraLive {
 
     private func parsePeerWireCaps(_ json: [String: Any]) {
         guard let caps = json["wire_caps"] as? [String: Any] else { return }
-        openMessageChannelIfOffered(caps)
         if (caps["k900_le"] as? Bool) == true {
             if !peerK900Le {
                 peerK900Le = true
@@ -9725,37 +9345,6 @@ extension MentraLive: PhoneAudioMonitorListener {
                 micSuspendedForAudio = false
                 startMicBeat()
             }
-        }
-    }
-}
-
-/// The BES update channel's way to the link's peripheral: on the main actor, as every other use of it.
-private final class MentraLiveBesUpdateGatt: BesUpdateGatt, @unchecked Sendable {
-    private weak var live: MentraLive?
-    private let peripheral: CBPeripheral
-    private let characteristic: CBCharacteristic
-
-    init(live: MentraLive, peripheral: CBPeripheral, characteristic: CBCharacteristic) {
-        self.live = live
-        self.peripheral = peripheral
-        self.characteristic = characteristic
-    }
-
-    func queueWrite(_ frame: Data) {
-        DispatchQueue.main.async { [peripheral, characteristic] in
-            peripheral.writeValue(frame, for: characteristic, type: .withResponse)
-        }
-    }
-
-    func queueSubscription(_ enable: Bool) {
-        DispatchQueue.main.async { [peripheral, characteristic] in
-            peripheral.setNotifyValue(enable, for: characteristic)
-        }
-    }
-
-    func release(_ channel: MentraLiveBesUpdateChannel) {
-        DispatchQueue.main.async { [weak live] in
-            MainActor.assumeIsolated { live?.releaseBesUpdateChannel(channel) }
         }
     }
 }
