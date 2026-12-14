@@ -237,6 +237,11 @@ struct GlassesStatus: CustomStringConvertible {
         intValue(values["deferredPhotosVersion"])
     }
 
+    /// The glasses transport's envelope version the glasses serve; nil or 0 without (Mentra Live).
+    var transportVersion: Int? {
+        intValue(values["transportVersion"])
+    }
+
     var bluetoothName: String {
         stringValue(values, "bluetoothName") ?? ""
     }
@@ -519,7 +524,7 @@ struct BluetoothStatus: CustomStringConvertible {
 
     func withDefaultDevice(_ device: Device?) -> BluetoothStatus {
         applying(BluetoothStatusUpdate(values: [
-            "default_wearable": device?.model.deviceType ?? "",
+            "default_wearable": device?.productName ?? "",
             "device_name": device?.name ?? "",
             "device_address": device?.identifier ?? "",
         ]))
@@ -684,7 +689,8 @@ struct BluetoothStatus: CustomStringConvertible {
         return Device(
             model: DeviceModel.fromDeviceType(defaultWearable),
             name: deviceName,
-            identifier: deviceAddress.isEmpty ? nil : deviceAddress
+            identifier: deviceAddress.isEmpty ? nil : deviceAddress,
+            productName: defaultWearable
         )
     }
 
@@ -798,6 +804,10 @@ struct GlassesStatusUpdate: CustomStringConvertible {
 
     var deferredPhotosVersion: Int? {
         optionalIntValue(values, "deferredPhotosVersion")
+    }
+
+    var transportVersion: Int? {
+        optionalIntValue(values, "transportVersion")
     }
 
     var bluetoothName: String? {
