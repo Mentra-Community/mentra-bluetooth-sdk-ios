@@ -249,6 +249,11 @@ final class MessageNode: @unchecked Sendable {
         "glasses message unhandled: \(type) from \(from) id \(id)"
     }
 
+    /// `node`'s current session: the `ses` of its last message here; nil before one.
+    func session(_ node: String) -> Int64? {
+        lock.withLock { sessions[node] }
+    }
+
     /// Hears a node that restarted, by name, until the returned closure is called.
     @discardableResult
     func addSessionListener(_ listener: @escaping (String) -> Void) -> () -> Void {
@@ -605,9 +610,10 @@ final class MessageNode: @unchecked Sendable {
 
     /// `node` came back with a new session: what waited on it is lost there.
     private func peerRestarted(_ node: String) {
-        let listeners = lock.withLock { Array(sessionListeners.values) }
-        listeners.forEach { $0(node) }
+        // What waited fails before the listeners hear of the restart, so what they ask the new session survives.
         let lost = lock.withLock { requests.filter { $0.value.to == node }.map(\.key) }
         lost.forEach { finish($0, Answer(body: nil, code: Codes.peerRestarted, message: "\(node) restarted")) }
+        let listeners = lock.withLock { Array(sessionListeners.values) }
+        listeners.forEach { $0(node) }
     }
 }
