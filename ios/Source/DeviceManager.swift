@@ -369,8 +369,7 @@ struct ViewState {
 
     /// STT:
     #if !os(macOS) && (!SWIFT_PACKAGE || MENTRA_FEATURE_LOCAL_STT)
-    // Resident: the selected model loads at start-up and stays loaded, so no session waits on a load.
-    private let transcriber = SherpaOnnxTranscriber(resident: true)
+    private let transcriber = SherpaOnnxTranscriber()
     #endif
 
     var viewStates: [ViewState] = [
@@ -1066,8 +1065,8 @@ struct ViewState {
         #endif
     }
 
-    /// Load the selected model (the recognizer is resident, so it may be loaded already). Returns
-    /// false only when that load failed; true once it is loaded.
+    /// Reload the selected model if on-device transcription is in demand. Returns false only
+    /// when that reload failed; true once it loaded or when there is no demand.
     func restartTranscriber() async -> Bool {
         #if !os(macOS) && (!SWIFT_PACKAGE || MENTRA_FEATURE_LOCAL_STT)
             Bridge.log("MAN: Restarting SherpaOnnxTranscriber via command")
