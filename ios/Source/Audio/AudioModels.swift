@@ -52,10 +52,6 @@ public struct MicPcmEvent: CustomStringConvertible {
     public let channels: Int
     public let encoding: String
     public let voiceActivityDetectionEnabled: Bool
-    /// The app's own speech may be in this buffer: it was playing where this microphone hears it, and the phone mic's
-    /// echo canceller wasn't removing it (`OwnSpeechPlayback`). A consumer that sends the microphone on while the app
-    /// speaks, like a voice assistant the user can talk over, holds such a buffer back, or it hears itself.
-    public let ownSpeechAudible: Bool
     public let values: [String: Any]
 
     public init(values: [String: Any]) {
@@ -75,8 +71,6 @@ public struct MicPcmEvent: CustomStringConvertible {
         normalized["channels"] = channels
         normalized["encoding"] = encoding
         normalized["voiceActivityDetectionEnabled"] = voiceActivityDetectionEnabled
-        let ownSpeechAudible = boolValue(values, "ownSpeechAudible") ?? false
-        normalized["ownSpeechAudible"] = ownSpeechAudible
 
         self.pcm = pcm
         self.sampleRate = sampleRate
@@ -84,7 +78,6 @@ public struct MicPcmEvent: CustomStringConvertible {
         self.channels = channels
         self.encoding = encoding
         self.voiceActivityDetectionEnabled = voiceActivityDetectionEnabled
-        self.ownSpeechAudible = ownSpeechAudible
         self.values = normalized
     }
 
