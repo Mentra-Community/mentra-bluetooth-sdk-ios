@@ -436,7 +436,8 @@ class MentraLive2: MentraLiveBase {
         )
     }
 
-    /// Mentra Live 2's versions: `asg` (the ASG client's build), `bes` and `system`. Every Mentra
+    /// Mentra Live 2's versions: `asg` (the ASG client's build), `bes` and `system`, and its
+    /// identity: `serial`, `bluetooth_mac` and `wifi_mac`. Every Mentra
     /// Live 2 ASG client takes the Wi-Fi forget and saved-networks protocol (version 1), under its
     /// session, and has deferred photos (2), Wi-Fi Direct (1) and hotspot OTA (1): Live 2 starts at
     /// PVT, with no older clients.
@@ -457,10 +458,8 @@ class MentraLive2: MentraLiveBase {
             fields["build_number"] = asg
             DeviceStore.shared.apply("glasses", "buildNumber", asg)
         }
-        // The BES version the glasses proved, or "" until they have: never an earlier one.
-        let bes = version("bes") ?? ""
-        fields["bes_fw_version"] = bes
-        DeviceStore.shared.apply("glasses", "besFirmwareVersion", bes)
+        // The BES version is the BES hello's, on this link: the glasses app's `bes` is not read.
+        fields["bes_fw_version"] = DeviceStore.shared.get("glasses", "besFirmwareVersion") as? String ?? ""
         // The board parts that failed, from the same BES answer; absent until the BES answered.
         if let faults = body["faults"] as? [Any] { fields["board_faults"] = faults.map { "\($0)" } }
         // The SoC's system version: the field every K900 update check reads (OtaUpdateCheckService).
@@ -469,6 +468,10 @@ class MentraLive2: MentraLiveBase {
             DeviceStore.shared.apply("glasses", "mtkFirmwareVersion", system)
             // Device info's "Firmware version" row.
             DeviceStore.shared.apply("glasses", "firmwareVersion", system)
+        }
+        // The glasses' identity, fixed for their life: empty only while the glasses don't know it.
+        for (key, store) in [("serial", "serialNumber"), ("bluetooth_mac", "bluetoothMacAddress"), ("wifi_mac", "wifiMacAddress")] {
+            if let value = version(key), !value.isEmpty { DeviceStore.shared.apply("glasses", store, value) }
         }
         applyAppCapabilities(fields)
         // One complete answer, as the local version-info accumulator expects it.
