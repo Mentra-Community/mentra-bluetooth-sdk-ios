@@ -115,9 +115,12 @@ class Bridge {
         Bridge.sendTypedMessage("pairing_info", body: body)
     }
 
+    /// `position`: where `data` begins on the microphone timeline (`DeviceManager.handlePcm` counts it).
     @MainActor
-    static func sendMicPcm(_ data: Data) {
-        Bridge.sendTypedMessage("mic_pcm", body: micPcmEventBody(data))
+    static func sendMicPcm(_ data: Data, position: Int64) {
+        var body = micPcmEventBody(data)
+        body["position"] = position
+        Bridge.sendTypedMessage("mic_pcm", body: body)
     }
 
     @MainActor
@@ -149,6 +152,9 @@ class Bridge {
             // rather than assume it. Read now, not captured: the point is which microphone is
             // selected for this buffer. Empty when the SDK has not selected one.
             "source": DeviceStore.shared.get("bluetooth", "currentMic") as? String ?? "",
+            // The app's own speech may be in this buffer (OwnSpeechPlayback): a miniapp that sends the
+            // microphone on while the app speaks holds it back, or it hears itself.
+            "ownSpeechAudible": OwnSpeechPlayback.audibleToMic(),
         ]
     }
 
@@ -450,6 +456,9 @@ class Bridge {
         }
         if let systemTimeMs = intValue(values["systemTimeMs"]) ?? intValue(values["system_time_ms"]) {
             body["systemTimeMs"] = systemTimeMs
+        }
+        if let boardFaults = values["boardFaults"] ?? values["board_faults"] {
+            body["boardFaults"] = boardFaults
         }
         if let hotspotOtaVersion = intValue(values["hotspotOtaVersion"])
             ?? intValue(values["hotspot_ota_version"])
