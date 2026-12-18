@@ -369,7 +369,8 @@ struct ViewState {
 
     /// STT:
     #if !os(macOS) && (!SWIFT_PACKAGE || MENTRA_FEATURE_LOCAL_STT)
-    private let transcriber = SherpaOnnxTranscriber()
+    // Resident: the selected model loads at start-up and stays loaded, so no session waits on a load.
+    private let transcriber = SherpaOnnxTranscriber(resident: true)
     #endif
 
     var viewStates: [ViewState] = [
@@ -452,10 +453,10 @@ struct ViewState {
         Bridge.sendMicLc3(lc3Data)
     }
 
-    private func handleSendingPcm(_ pcmData: Data) {
+    private func handleSendingPcm(_ pcmData: Data, position: Int64) {
         // Bridge.log("MAN: handleSendingPcm() shouldSendPcm: \(shouldSendPcm) shouldSendLc3: \(shouldSendLc3)")
         if shouldSendPcm {
-            Bridge.sendMicPcm(pcmData)
+            Bridge.sendMicPcm(pcmData, position: position)
         }
         if shouldSendLc3 {
             convertAndSendMicLc3(pcmData)
@@ -557,13 +558,26 @@ struct ViewState {
         Bridge.sendMicHealth(micHealth(), reason: "decode_failure")
     }
 
-    func handlePcm(_ pcmData: Data) {
-        // The wake word, phone-side speech activity, and local STT all hear the same 16 kHz mono PCM.
+    /// The microphone timeline: 16 kHz samples handled by `handlePcm` so far, from every
+    /// microphone. `mic_pcm` buffers carry where they begin on it, and a wake-word detection where
+    /// its phrase began, so a consumer finds the phrase in the audio it kept.
+    private var micPosition: Int64 = 0
+    private let micPositionLock = NSLock()
+
+    /// `wakePcm` is the same audio as the wake-word detector should hear it: from the phone's own
+    /// mic, the echo canceller's output before its suppressor (`PhoneEchoCanceller.processCapture`).
+    func handlePcm(_ pcmData: Data, wakePcm: Data? = nil) {
+        micPositionLock.lock()
+        let position = micPosition
+        micPosition += Int64(pcmData.count / 2)
+        micPositionLock.unlock()
+        // The wake word, phone-side speech activity, and local STT all hear the same 16 kHz mono PCM,
+        // the wake word before the echo canceller's suppressor.
         #if !os(macOS) && (!SWIFT_PACKAGE || MENTRA_FEATURE_LOCAL_STT)
-            WakeWordDetector.shared.accept(pcmData)
+            WakeWordDetector.shared.accept(wakePcm ?? pcmData, position: position)
             SpeechActivityMonitor.shared.accept(pcmData)
         #endif
-        handleSendingPcm(pcmData)
+        handleSendingPcm(pcmData, position: position)
 
         // Send PCM to local transcriber.
 #if !os(macOS) && (!SWIFT_PACKAGE || MENTRA_FEATURE_LOCAL_STT)
@@ -579,7 +593,9 @@ struct ViewState {
 
         // allow the sgc to make changes to the micRanking:
         micRanking = sgc?.sortMicRanking(list: micRanking) ?? micRanking
-        // Bridge.log("MAN: updateMicState() micRanking: \(micRanking)")
+        let pin = micSourcePin
+        let ranking = MicSourcePin.selectionOrder(micRanking, pin: pin)
+        // Bridge.log("MAN: updateMicState() micRanking: \(micRanking) pin: \(pin ?? "none")")
 
         var phoneMicUnavailable = systemMicUnavailable
 
@@ -592,7 +608,7 @@ struct ViewState {
         #endif
 
         if micEnabled {
-            for micMode in micRanking {
+            for micMode in ranking {
                 if micMode == MicTypes.PHONE_INTERNAL || micMode == MicTypes.BLUETOOTH_CLASSIC
                     || micMode == MicTypes.BLUETOOTH
                 {
@@ -643,9 +659,46 @@ struct ViewState {
         // log if no mic was found:
         if micUsed == "" && micEnabled {
             Bridge.log("MAN: No available mic found!")
+            guard let pin else { return }
+            // A pin taken while another microphone was already recording must still close it:
+            // leaving it open would keep feeding PCM that the pinned consumer will reject, with
+            // the phone's indicator lit for audio nobody uses.
+            stopMicsExcept(micUsed)
+            reportPinnedSourceUnavailable(pin)
             return
         }
 
+        stopMicsExcept(micUsed)
+    }
+
+    /// Call-scoped microphone source lock, or nil for the normal ranking.
+    ///
+    /// Only `MicTypes.GLASSES_CUSTOM` is supported today: it exists so an ACS call or a managed
+    /// stream can promise that the wearer's own microphone, and nothing else, is what reaches the
+    /// far end.
+    private var micSourcePin: String?
+
+    /// Restrict microphone selection to one source for the duration of a call, or release it.
+    ///
+    /// Releasing re-runs selection so every other consumer (cloud LC3, miniapp `audio_chunk`,
+    /// on-device STT) gets the source its own preference asks for back. A `preferred_mic` change
+    /// made while the pin is held is stored but not applied until this releases.
+    func setMicSourcePin(_ source: String?) throws {
+        let normalized = try MicSourcePin.normalize(source)
+        guard micSourcePin != normalized else { return }
+        micSourcePin = normalized
+        Bridge.log("MAN: setMicSourcePin(\(normalized ?? "nil"))")
+        updateMicState()
+    }
+
+    /// Report a pinned source that cannot be opened. Emitted rather than silently fixed, because
+    /// the fix, opening a different microphone, is the thing the pin exists to forbid.
+    private func reportPinnedSourceUnavailable(_ pin: String) {
+        Bridge.log("MAN: pinned mic source '\(pin)' is unavailable; no fallback will be started")
+        Bridge.sendMicHealth(micHealth(), reason: "pinned-source-unavailable")
+    }
+
+    private func stopMicsExcept(_ micUsed: String) {
         // go through and disable all mics after the first used one:
         var allMics = micRanking
         // add any missing mics to the list:
@@ -753,6 +806,10 @@ struct ViewState {
 
     func initSGC(_ wearable: String) {
         Bridge.log("Initializing manager for wearable: \(wearable)")
+        if wearable == DeviceTypes.UNSUPPORTED {
+            Bridge.log("MAN: unsupported Mentra product has no manager")
+            return
+        }
         if sgc != nil && sgc?.type != wearable {
             Bridge.log("MAN: Manager already initialized, cleaning up previous sgc")
             sgc?.cleanup()
@@ -771,6 +828,8 @@ struct ViewState {
             sgc = G1()
         } else if wearable.contains(DeviceTypes.G2) {
             sgc = G2()
+        } else if wearable == DeviceTypes.LIVE_2 {
+            sgc = MentraLive2()
         } else if wearable.contains(DeviceTypes.LIVE) {
             sgc = MentraLive()
         } else if wearable.contains(DeviceTypes.NIMO) {
@@ -795,7 +854,6 @@ struct ViewState {
             }
         }
 #endif
-        // update device model:
         DeviceStore.shared.apply("glasses", "deviceModel", sgc?.type ?? "")
     }
 
@@ -942,7 +1000,6 @@ struct ViewState {
         // shared micEnabled flag alone is not evidence of a running hardware stream.
         let expected = micEnabled && currentMic == MicTypes.GLASSES_CUSTOM
             && sgc?.fullyBooted == true && sgc?.hasMic == true
-            && sgc?.isMicSuspendedForAudio != true
             && !PhoneAudioMonitor.getInstance().isOwnAppAudioPlaying()
         micWatchdog.expectAudio(expected, at: micWatchdogNow())
     }
@@ -1022,8 +1079,8 @@ struct ViewState {
         #endif
     }
 
-    /// Reload the selected model if on-device transcription is in demand. Returns false only
-    /// when that reload failed; true once it loaded or when there is no demand.
+    /// Load the selected model (the recognizer is resident, so it may be loaded already). Returns
+    /// false only when that load failed; true once it is loaded.
     func restartTranscriber() async -> Bool {
         #if !os(macOS) && (!SWIFT_PACKAGE || MENTRA_FEATURE_LOCAL_STT)
             Bridge.log("MAN: Restarting SherpaOnnxTranscriber via command")
@@ -1182,6 +1239,7 @@ struct ViewState {
         pendingController = ""
         defaultController = controller.type
         searching = false
+        searchingController = false
 
         // save the default_controller now that we're connected:
         Bridge.saveSetting("default_controller", defaultController)
@@ -1615,7 +1673,7 @@ struct ViewState {
 
     func setWifiAdbState(_ enabled: Bool, expectedBluetoothMac: String?) throws {
         guard let expectedBluetoothMac else { setWifiAdbState(enabled); return }
-        guard let live = sgc as? MentraLive else {
+        guard let live = sgc as? MentraLiveBase else {
             throw BluetoothSdkError(code: "glasses_not_connected", message: "Mentra Live glasses are not connected.")
         }
         // Capture one driver; its own session identity guards the actual queue insertion.
@@ -1647,7 +1705,7 @@ struct ViewState {
 
     func sendOtaQueryStatus() {
         Bridge.log("MAN: 📱 Sending OTA query status command to glasses")
-        (sgc as? MentraLive)?.sendOtaQueryStatus()
+        (sgc as? MentraLiveBase)?.sendOtaQueryStatus()
     }
 
     func startAr99OtaFromFile(_ path: String) throws -> Bool {
@@ -1668,8 +1726,8 @@ struct ViewState {
         ar99.sendFactoryReset()
     }
 
-    private func liveSgc() throws -> MentraLive {
-        guard let live = sgc as? MentraLive else {
+    private func liveSgc() throws -> MentraLiveBase {
+        guard let live = sgc as? MentraLiveBase else {
             throw BluetoothSdkError(code: "unsupported_device", message: "This command requires Mentra Live glasses.")
         }
         return live
@@ -1710,22 +1768,6 @@ struct ViewState {
         try liveSgc().sendCameraFovSetting(requestId: requestId, fov: fov, roiPosition: roiPosition)
     }
 
-    func sendLegacyCameraFovSetting(fov: Int, roiPosition: Int) throws {
-        let glassesConnected = DeviceStore.shared.get("glasses", "connected") as? Bool ?? false
-        guard glassesConnected else {
-            throw BluetoothSdkError(code: "not_connected", message: "Mentra Live glasses are not connected.")
-        }
-        try liveSgc().sendCameraFovSetting(requestId: nil, fov: fov, roiPosition: roiPosition)
-    }
-
-    func restoreLegacyCameraFovSetting() throws {
-        let glassesConnected = DeviceStore.shared.get("glasses", "connected") as? Bool ?? false
-        guard glassesConnected else {
-            throw BluetoothSdkError(code: "not_connected", message: "Mentra Live glasses are not connected.")
-        }
-        try liveSgc().sendCameraFovSetting()
-    }
-
     func sendCameraFovOverride(
         requestId: String,
         leaseId: String,
@@ -1759,7 +1801,7 @@ struct ViewState {
         zsl: Bool? = nil,
         mfnr: Bool? = nil
     ) throws {
-        guard let live = sgc as? MentraLive else {
+        guard let live = sgc as? MentraLiveBase else {
             // Fail fast like other camera commands so the SDK promise rejects immediately instead
             // of hanging until the request timeout with no camera_status.
             throw BluetoothSdkError(
@@ -1804,7 +1846,7 @@ struct ViewState {
     /// Glasses will respond with version_info message containing build number, firmware version, etc.
     func requestVersionInfo(requestId: String? = nil) {
         Bridge.log("MAN: 📱 Requesting version info from glasses")
-        if let live = sgc as? MentraLive {
+        if let live = sgc as? MentraLiveBase {
             live.requestVersionInfo(requestId: requestId)
         } else {
             sgc?.requestVersionInfo()
@@ -1882,7 +1924,7 @@ struct ViewState {
 
     /// Mentra Live only: K900 `cs_getvol` / `sr_getvol` (step volume 0-5).
     func getGlassesMediaVolume() async throws -> [String: Any] {
-        guard let live = sgc as? MentraLive else {
+        guard let live = sgc as? MentraLiveBase else {
             throw NSError(
                 domain: "DeviceManager",
                 code: 100,
@@ -1899,7 +1941,7 @@ struct ViewState {
 
     /// Mentra Live only: K900 `cs_vol` / `sr_vol`.
     func setGlassesMediaVolume(level: Int) async throws -> [String: Any] {
-        guard let live = sgc as? MentraLive else {
+        guard let live = sgc as? MentraLiveBase else {
             throw NSError(
                 domain: "DeviceManager",
                 code: 100,
@@ -1944,8 +1986,8 @@ struct ViewState {
             return
         }
         initSGC(defaultWearable)
-        (sgc as? MentraLive)?.setRequiresAncs(requiresAncs)
-        if let live = sgc as? MentraLive {
+        (sgc as? MentraLiveBase)?.setRequiresAncs(requiresAncs)
+        if let live = sgc as? MentraLiveBase {
             let pairingState = MentraLivePairingStateStore.shared
             if pairingState.isRejected {
                 Bridge.log("MAN: connectDefault skipped — Mentra Live pairing_rejected (Pair Again or forget)")
@@ -1999,13 +2041,17 @@ struct ViewState {
         // if the pending wearable is a controller, don't disconnect, use the controller manager to connect
         if ControllerTypes.ALL.contains(pendingWearable) {
             controller?.disconnect()
+            // controller can be nil here: during R1 pairing, disconnectController() runs just before this
+            // call and clears it. Re-create it (as connectDevice does) so connectById is not a silent no-op.
+            initController(pendingWearable)
+            searchingController = true
             controller?.connectById(name)
             return
         }
 
-        // Only an existing Mentra Live manager is reused. Calling initSGC first would swap out a
-        // manager of another model here, before the queued handoff below disposes of it.
-        if pendingWearable.contains(DeviceTypes.LIVE), let live = sgc as? MentraLive, !live.isManagerKilled {
+        // Only an existing manager of the selected model is reused. Calling initSGC first would swap
+        // out a manager of another model here, before the queued handoff below disposes of it.
+        if let live = sgc as? MentraLiveBase, live.type == pendingWearable, !live.isManagerKilled {
             // The pairing scan already found this peripheral. Destroying the
             // manager here drops it, and the glasses are no longer discoverable
             // after the BLE bond, so the replacement scan never sees them.
@@ -2025,13 +2071,17 @@ struct ViewState {
             self.pendingDeviceName = name
 
             initSGC(self.pendingWearable)
-            (sgc as? MentraLive)?.setRequiresAncs(requiresAncs)
+            (sgc as? MentraLiveBase)?.setRequiresAncs(requiresAncs)
             sgc?.connectById(name)
         }
     }
 
     func connectDevice(_ deviceModel: String, _ deviceName: String) {
         Bridge.log("MAN: Connecting to device: \(deviceModel) \(deviceName)")
+        if deviceModel == DeviceTypes.UNSUPPORTED {
+            Bridge.log("MAN: refusing to connect an unsupported Mentra product")
+            return
+        }
         if DeviceTypes.ALL.contains(deviceModel) {
             pendingWearable = deviceModel
             initSGC(pendingWearable)
@@ -2135,6 +2185,19 @@ struct ViewState {
         forget()
     }
 
+    /// Mentra Live 2: the glasses forget every phone, this one included, then this phone forgets them: the
+    /// pairing state they were flashed with, for glasses leaving the factory.
+    func forgetAllPhones() async throws -> ForgetAllPhonesResult {
+        guard let live = sgc as? MentraLive2 else {
+            throw BluetoothSdkError(code: "unsupported", message: "Only connected Mentra Live 2 glasses forget all phones.")
+        }
+        let result = try await live.forgetAllPhones()
+        // The glasses kept none of this phone's keys: nothing is left to take it back with.
+        if !result.ownerExists, result.bonds == 0 { clearFormerOwnerKeys() }
+        forget()
+        return result
+    }
+
     func forget() {
         Bridge.log("MAN: Forgetting smart glasses")
         MentraLivePairingStateStore.shared.update("forget") { $0.onForget() }
@@ -2147,7 +2210,7 @@ struct ViewState {
         // With no connection object, MentraLive.forget() can't run. Only clear Live's saved
         // identity when Live is the target: forgetting G1/G2 must not touch a Live unit's.
         if sgc == nil, defaultWearable.contains(DeviceTypes.LIVE) || pendingWearable.contains(DeviceTypes.LIVE) {
-            MentraLive.clearSavedPeripheral()
+            MentraLiveBase.clearSavedPeripheral()
         }
         // Call forget first to stop timers/handlers/reconnect logic
         sgc?.forget()
@@ -2177,6 +2240,10 @@ struct ViewState {
 
     func findCompatibleDevices(_ deviceModel: String) {
         Bridge.log("MAN: Searching for compatible device names for: \(deviceModel)")
+        if deviceModel == DeviceTypes.UNSUPPORTED {
+            Bridge.log("MAN: not scanning for an unsupported Mentra product")
+            return
+        }
 
         // reset the search results:
         searchResults = []
