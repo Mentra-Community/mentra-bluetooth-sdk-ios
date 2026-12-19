@@ -237,8 +237,6 @@ struct GlassesStatus: CustomStringConvertible {
         intValue(values["deferredPhotosVersion"])
     }
 
-    // The glasses transport's envelope version the glasses serve; nil or 0 without (Mentra Live).
-
     var bluetoothName: String {
         stringValue(values, "bluetoothName") ?? ""
     }
@@ -273,11 +271,6 @@ struct GlassesStatus: CustomStringConvertible {
 
     var charging: Bool {
         boolValue(values, "charging") ?? false
-    }
-
-    /// A cable powers the glasses' charger, charging or full; nil from glasses that don't say (Mentra Live 2 does).
-    var chargerConnected: Bool? {
-        boolValue(values, "chargerConnected")
     }
 
     var caseBatteryLevel: Int {
@@ -399,20 +392,9 @@ struct GlassesStatus: CustomStringConvertible {
             dictionary.removeValue(forKey: "hotspotPassword")
             dictionary.removeValue(forKey: "hotspotGatewayIp")
             dictionary.removeValue(forKey: "hotspotFrequency")
-            dictionary.removeValue(forKey: "hotspotFrequency")
+        dictionary.removeValue(forKey: "hotspotFrequency")
         }
         return dictionary
-    }
-}
-
-/// What Mentra Live 2 kept after forgetting every phone (pairing-spec V10): no owner and 0 bonds is the
-/// pairing state it was flashed with.
-public struct ForgetAllPhonesResult {
-    public let ownerExists: Bool
-    public let bonds: Int
-
-    public func toMap() -> [String: Any] {
-        ["ownerExists": ownerExists, "bonds": bonds]
     }
 }
 
@@ -420,8 +402,6 @@ public struct VersionInfoResult: CustomStringConvertible {
     public let androidVersion: String
     public let firmwareVersion: String
     public let besFirmwareVersion: String
-    /// Mentra Live 2: the board parts that failed, by the BES's names (empty when every part answered); nil when not reported.
-    public let boardFaults: [String]?
     public let mtkFirmwareVersion: String
     public let buildNumber: String
     public let systemTimeMs: Int?
@@ -438,7 +418,6 @@ public struct VersionInfoResult: CustomStringConvertible {
         androidVersion = status.androidVersion
         firmwareVersion = status.firmwareVersion
         besFirmwareVersion = status.besFirmwareVersion
-        boardFaults = nil
         mtkFirmwareVersion = status.mtkFirmwareVersion
         buildNumber = status.buildNumber
         systemTimeMs = intValue(status.values["systemTimeMs"])
@@ -456,7 +435,6 @@ public struct VersionInfoResult: CustomStringConvertible {
         androidVersion = stringValue(values, "androidVersion", "android_version") ?? ""
         firmwareVersion = stringValue(values, "firmwareVersion", "firmware_version") ?? ""
         besFirmwareVersion = stringValue(values, "besFirmwareVersion", "bes_fw_version") ?? ""
-        boardFaults = (values["boardFaults"] ?? values["board_faults"]) as? [String]
         mtkFirmwareVersion = stringValue(values, "mtkFirmwareVersion", "mtk_fw_version") ?? ""
         buildNumber = stringValue(values, "buildNumber", "build_number") ?? ""
         systemTimeMs = intValue(values["systemTimeMs"]) ?? intValue(values["system_time_ms"])
@@ -490,9 +468,6 @@ public struct VersionInfoResult: CustomStringConvertible {
         ]
         if let systemTimeMs {
             values["systemTimeMs"] = systemTimeMs
-        }
-        if let boardFaults {
-            values["boardFaults"] = boardFaults
         }
         // Only when known: per-chunk events may omit package identity. Emitting an empty value
         // would overwrite a known identity, which the OTA guard uses to identify stock.
@@ -544,7 +519,7 @@ struct BluetoothStatus: CustomStringConvertible {
 
     func withDefaultDevice(_ device: Device?) -> BluetoothStatus {
         applying(BluetoothStatusUpdate(values: [
-            "default_wearable": device?.productName ?? "",
+            "default_wearable": device?.model.deviceType ?? "",
             "device_name": device?.name ?? "",
             "device_address": device?.identifier ?? "",
         ]))
@@ -709,8 +684,7 @@ struct BluetoothStatus: CustomStringConvertible {
         return Device(
             model: DeviceModel.fromDeviceType(defaultWearable),
             name: deviceName,
-            identifier: deviceAddress.isEmpty ? nil : deviceAddress,
-            productName: defaultWearable
+            identifier: deviceAddress.isEmpty ? nil : deviceAddress
         )
     }
 
@@ -872,10 +846,6 @@ struct GlassesStatusUpdate: CustomStringConvertible {
 
     var charging: Bool? {
         optionalBoolValue(values, "charging")
-    }
-
-    var chargerConnected: Bool? {
-        optionalBoolValue(values, "chargerConnected")
     }
 
     var caseBatteryLevel: Int? {
