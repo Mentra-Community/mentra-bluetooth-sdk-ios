@@ -17,7 +17,7 @@ enum BluetoothSdkDefaults {
     static let wearDetectionEnabled = true
     static let unwornPowerOffEnabled = false
     private static let infoSdkVersionKey = "MentraBluetoothSdkVersion"
-    private static let swiftPackageSdkVersion = "3.6.0-dev.2192"
+    private static let swiftPackageSdkVersion = "3.6.0-dev.2193"
     private static let swiftPackageSdkVersionPlaceholder = "__MENTRA" + "_BLUETOOTH_SDK_VERSION__"
 
     private static func normalizedSdkVersion(_ value: String?) -> String? {
