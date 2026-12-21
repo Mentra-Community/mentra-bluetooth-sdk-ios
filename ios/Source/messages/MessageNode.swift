@@ -49,7 +49,7 @@ enum Codes {
 /// route up, and one not acknowledged `giveUpMs` after it was queued fails `unreachable`. Requests
 /// get zero or more progress answers, then one final; a request's timeout starts once it is
 /// acknowledged, and each progress restarts it. Messages to another node pass on unchanged. A node
-/// that comes back with a new session restarted: the requests waiting on it are rejected.
+/// that comes back with a new session restarted: the requests waiting on its old one are rejected.
 final class MessageNode: @unchecked Sendable {
     static let requestTimeoutMs: Int64 = 10000
     static let giveUpMs: Int64 = 30000
@@ -59,6 +59,8 @@ final class MessageNode: @unchecked Sendable {
         var pri: Int?
         var key: String?
         var ttl: Int64?
+        /// The transport's own to set: this link takes the message ahead of the route while it is up.
+        var link: String?
     }
 
     /// How a send ended: acknowledged over `link`, or failed with `code`.
@@ -169,6 +171,8 @@ final class MessageNode: @unchecked Sendable {
         let onProgress: ([String: Any]) -> Void
         let done: (Answer) -> Void
         var cancelTimeout: (() -> Void)?
+        /// The session of `to` that acknowledged it; a later one still answers it.
+        var heardBy: Int64?
 
         init(to: String, type: String, timeoutMs: Int64, onProgress: @escaping ([String: Any]) -> Void, done: @escaping (Answer) -> Void) {
             self.to = to
@@ -278,7 +282,7 @@ final class MessageNode: @unchecked Sendable {
     /// arrived, `timeout` when no answer came `timeoutMs` after it arrived or after its last progress.
     func request(_ to: String, _ type: String, _ body: [String: Any], options: Options = Options(),
                  timeoutMs: Int64 = MessageNode.requestTimeoutMs, onProgress: @escaping ([String: Any]) -> Void = { _ in },
-                 onDelivered: @escaping () -> Void = {}, done: @escaping (Answer) -> Void)
+                 done: @escaping (Answer) -> Void)
     {
         let (id, entry): (Int64, Outstanding) = lock.withLock {
             nextId += 1
@@ -290,7 +294,6 @@ final class MessageNode: @unchecked Sendable {
         post(message, options: options) { [weak self] result in
             if result.acked {
                 self?.armTimeout(id, entry)
-                onDelivered()
             } else {
                 self?.finish(id, Answer(body: nil, code: result.code, message: result.reason))
             }
@@ -333,7 +336,7 @@ final class MessageNode: @unchecked Sendable {
     func receive(_ message: Envelope, on link: MessageLink) {
         if message.to != selfNode { return forward(message) }
         if message.kind == Envelope.Kind.ack {
-            if message.rses == ses, let seq = message.ack { acked(seq, link) }
+            if message.rses == ses, let seq = message.ack { acked(seq, link, by: message.ses) }
             return
         }
         guard Envelope.Kind.known.contains(message.kind), let seq = message.seq else { return }
@@ -355,7 +358,7 @@ final class MessageNode: @unchecked Sendable {
             return (first, restarted)
         }
         guard let seen else { return }
-        if seen.restarted { peerRestarted(message.from) }
+        if seen.restarted { peerRestarted(message.from, now: message.ses) }
         if seen.first { deliver(message, link) }
     }
 
@@ -386,6 +389,7 @@ final class MessageNode: @unchecked Sendable {
         let typed = message.kind == Envelope.Kind.event || message.kind == Envelope.Kind.request
         let pri = options?.pri ?? (typed ? Priorities.of(selfNode, message.type) : message.pri)
         var replaced: [Entry] = []
+        var direct: MessageLink?
         let entry: Entry? = lock.withLock {
             nextSeq += 1
             var numbered = message
@@ -398,14 +402,18 @@ final class MessageNode: @unchecked Sendable {
             if let key = numbered.key {
                 replaced = removeQueued { !$0.forwarded && $0.message.to == numbered.to && $0.message.key == key }
             }
-            enqueue(entry)
+            if let name = options?.link {
+                direct = (routes[numbered.to] ?? []).first { $0.name == name && hasRoom($0) }
+            }
+            enqueue(entry, on: direct)
             return entry
         }
-        guard entry != nil else {
+        guard let entry else {
             done?(Result(link: nil, code: Codes.tooLarge, reason: "\(message.type ?? message.kind) is over \(Envelope.maxBytes) bytes"))
             return
         }
         replaced.forEach { $0.done?(Result(link: nil, code: Codes.superseded, reason: "replaced by a newer \($0.message.key ?? "")")) }
+        if let direct, !direct.send(entry.message.encode()) { refused(entry, direct) }
         pump()
     }
 
@@ -425,9 +433,14 @@ final class MessageNode: @unchecked Sendable {
         if queued { pump() }
     }
 
-    /// Under the lock.
-    private func enqueue(_ entry: Entry) {
-        insert(entry, atHead: false)
+    /// Under the lock: `entry` waits for its route, or is on `link` at once.
+    private func enqueue(_ entry: Entry, on link: MessageLink? = nil) {
+        if let link {
+            entry.link = link
+            load[ObjectIdentifier(link)] = (load[ObjectIdentifier(link)] ?? 0) + 1
+        } else {
+            insert(entry, atHead: false)
+        }
         if !entry.forwarded { pending[entry.message.seq!] = entry }
         entry.cancelGiveUp = clock.schedule(giveUpMs) { [weak self, weak entry] in
             if let entry { self?.giveUp(entry) }
@@ -486,10 +499,13 @@ final class MessageNode: @unchecked Sendable {
         if report { entry.done?(Result(link: nil, code: Codes.unreachable, reason: "not acknowledged in \(giveUpMs / 1000) s")) }
     }
 
-    private func acked(_ seq: Int64, _ link: MessageLink) {
+    private func acked(_ seq: Int64, _ link: MessageLink, by: Int64) {
         let entry: Entry? = lock.withLock {
             guard let entry = pending.removeValue(forKey: seq) else { return nil }
             if entry.link == nil { removeFromQueue(entry) }
+            if !entry.forwarded, entry.message.kind == Envelope.Kind.request, let id = entry.message.id {
+                requests[id]?.heardBy = by
+            }
             return entry
         }
         guard let entry else { return }
@@ -530,13 +546,7 @@ final class MessageNode: @unchecked Sendable {
             if stop { return }
             guard let (entry, link) = next else { continue }
             if !link.send(entry.message.encode()) {
-                lock.withLock {
-                    load[ObjectIdentifier(link)] = max(0, (load[ObjectIdentifier(link)] ?? 1) - 1)
-                    if entry.forwarded || pending[entry.message.seq!] === entry {
-                        entry.link = nil
-                        insert(entry, atHead: true)
-                    }
-                }
+                self.refused(entry, link)
                 refused.insert(link.name)
             } else if entry.forwarded {
                 entry.cancelGiveUp?()
@@ -544,11 +554,27 @@ final class MessageNode: @unchecked Sendable {
         }
     }
 
+    /// `link` didn't take `entry`: it goes back to the head of its queue.
+    private func refused(_ entry: Entry, _ link: MessageLink) {
+        lock.withLock {
+            load[ObjectIdentifier(link)] = max(0, (load[ObjectIdentifier(link)] ?? 1) - 1)
+            if entry.forwarded || pending[entry.message.seq!] === entry {
+                entry.link = nil
+                insert(entry, atHead: true)
+            }
+        }
+    }
+
+    /// Under the lock: whether `link` is up with room in its window.
+    private func hasRoom(_ link: MessageLink) -> Bool {
+        link.isUp() && (load[ObjectIdentifier(link)] ?? 0) < link.window
+    }
+
     /// Under the lock: the next frame and the link to take it, or nil. Collects `expired`.
     private func nextFrame(_ refused: Set<String>, _ expired: inout [Entry]) -> (Entry, MessageLink)? {
         for to in queueOrder {
             guard let link = (routes[to] ?? []).first(where: { $0.isUp() }) else { continue }
-            if refused.contains(link.name) || (load[ObjectIdentifier(link)] ?? 0) >= link.window { continue }
+            if refused.contains(link.name) || !hasRoom(link) { continue }
             for level in 0 ..< 3 {
                 while !queues[to]![level].isEmpty {
                     let entry = queues[to]![level].removeFirst()
@@ -618,10 +644,12 @@ final class MessageNode: @unchecked Sendable {
         return true
     }
 
-    /// `node` came back with a new session: what waited on it is lost there.
-    private func peerRestarted(_ node: String) {
+    /// `node` came back with session `now`: what waited on an older one is lost there. A request
+    /// `now` already acknowledged stays, since acks don't tell a node's session here: the new
+    /// session's first message can be its answer.
+    private func peerRestarted(_ node: String, now: Int64) {
         // What waited fails before the listeners hear of the restart, so what they ask the new session survives.
-        let lost = lock.withLock { requests.filter { $0.value.to == node }.map(\.key) }
+        let lost = lock.withLock { requests.filter { $0.value.to == node && $0.value.heardBy != now }.map(\.key) }
         lost.forEach { finish($0, Answer(body: nil, code: Codes.peerRestarted, message: "\(node) restarted")) }
         let listeners = lock.withLock { Array(sessionListeners.values) }
         listeners.forEach { $0(node) }

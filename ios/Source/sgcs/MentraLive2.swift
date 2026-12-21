@@ -14,8 +14,10 @@ class MentraLive2: MentraLiveBase {
         let transport = GlassesTransport.shared
         transport.setLinks(Nodes.asg, [transportBluetoothLink, TransportWifiLink.shared])
         transport.setLinks(Nodes.bes, [transportBluetoothLink])
+        // Files to the ASG client: the transport orders the links by its file route.
+        transport.setFileLinks(Nodes.asg, [TransportWifiLink.shared, bluetoothFileLink])
         // The glasses' events, each read by its type (`handleLive2Event`).
-        transport.messages.addEventListener { [weak self] event in
+        stopGlassesEvents = transport.messages.addEventListener { [weak self] event in
             DispatchQueue.main.async { self?.handleLive2Event(event) }
         }
         // A new ASG client session is a restart: Mentra Live 2 runs its readiness again.
@@ -43,16 +45,16 @@ class MentraLive2: MentraLiveBase {
     /// Numbers the delivery ids of Mentra Live 2 messages.
     private var channelMessageCounter = 0
 
-    /// Mentra Live 2's file channel: raw file bytes, each file announced by a `file` request
-    /// (`BluetoothFileLink`). Never the old frame, never its acks.
+    /// Mentra Live 2's file channel: the glasses' file records, a header and then its bytes. Never
+    /// the old frame, never its acks.
     private func attachLive2FileChannel(_ channel: CBL2CAPChannel, channelId: UUID) {
-        let link = bluetoothFileLink
+        let files = GlassesTransport.shared.incomingFiles
         let reader = MentraLiveL2capChannel(
             name: "file",
             channel: channel,
-            onBytes: link.receiver.add,
+            onBytes: { files.add(GlassesTransport.bluetooth, $0) },
             onClose: { [weak self] in
-                link.receiver.channelClosed()
+                files.linkClosed(GlassesTransport.bluetooth)
                 DispatchQueue.main.async {
                     guard let self, self.l2capFileChannelId == channelId else { return }
                     self.closeL2capFileChannel()
@@ -62,9 +64,6 @@ class MentraLive2: MentraLiveBase {
         )
         l2capFileChannel = reader
         bluetoothFileChannel.use(reader)
-        // Files from the glasses arrive here; the ASG client takes none over Bluetooth yet, so the
-        // phone sends it files over Wi-Fi only.
-        GlassesTransport.shared.setFileLinks(Nodes.asg, [TransportWifiLink.shared])
         reader.start()
         GlassesTransport.shared.linkChanged()
         Bridge.log("LIVE: L2CAP file: channel open (PSM 0xC9)")
@@ -90,24 +89,8 @@ class MentraLive2: MentraLiveBase {
         }
     }
 
-    /// Mentra Live 2's files over Bluetooth, both ways; a received one goes where the old frame's did.
-    private lazy var bluetoothFileLink = BluetoothFileLink(
-        node: GlassesTransport.shared.messages, clock: GlassesTransport.shared.clock, channel: bluetoothFileChannel
-    ) { [weak self] _, name, data in
-        DispatchQueue.main.async { self?.handleBluetoothFile(name, data) }
-    }
-
-    /// A whole, checked file from Mentra Live 2: to its photo, incident relay or the received files.
-    private func handleBluetoothFile(_ fileName: String, _ data: Data) {
-        let id = MentraLiveFileRouting.idWithoutPathExtension(fileName)
-        if let relay = bleIncidentLogRelays[id] {
-            uploadBleIncidentLogRelay(relay: relay, fileName: fileName, data: data)
-        } else if let photo = blePhotoTransfers.removeValue(forKey: id) {
-            processAndUploadBlePhoto(photo, imageData: data)
-        } else {
-            saveReceivedFile(fileName: fileName, fileData: data, fileType: 0)
-        }
-    }
+    /// Mentra Live 2's files to the glasses over Bluetooth.
+    private lazy var bluetoothFileLink = BluetoothFileLink(node: GlassesTransport.shared.messages, channel: bluetoothFileChannel)
 
     /// The message channel closed, or didn't open, with GATT up: open it again later, on this link
     /// only. The BES closes the channel just before the link drops when it restarts, and the
@@ -171,7 +154,7 @@ class MentraLive2: MentraLiveBase {
         if let id = connectedPeripheral?.identifier.uuidString { GlassesTransport.shared.peer(id) }
         GlassesTransport.shared.linkChanged()
         handleLive2Ready()
-        // Files follow their `file` request on the file channel.
+        // Files go on the file channel.
         openL2capFileChannel()
     }
 
@@ -470,6 +453,7 @@ class MentraLive2: MentraLiveBase {
             "saved_wifi_networks_version": 1,
             "deferred_photos": 2,
             "wifi_direct_version": 1,
+            "wifi_lan_version": body["wifi_lan_version"] as? Int ?? 0,
             "hotspot_ota_version": 1,
         ]
         if let requestId { fields["request_id"] = requestId }

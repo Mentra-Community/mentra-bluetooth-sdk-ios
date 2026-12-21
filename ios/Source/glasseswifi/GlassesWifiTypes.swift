@@ -3,6 +3,7 @@ import Foundation
 /// The radio of the glasses Wi-Fi link.
 public enum GlassesWifiKind: String, Sendable {
     case hotspot
+    case lan
     case wifiDirect = "wifi_direct"
 }
 
@@ -19,9 +20,9 @@ public enum GlassesWifiPurpose: String, Sendable {
 /// The link as it is up: the glasses' network, and where the glasses and the phone are on it.
 public struct GlassesWifiBinding: Equatable, Sendable {
     public let ssid: String
-    /// The hotspot's password; empty for a Wi-Fi Direct group, which needs none from its users.
+    /// The hotspot's password; empty for Wi-Fi Direct and LAN.
     public let password: String
-    /// The glasses' address on the link.
+    /// The glasses' endpoint. On LAN this is a session alias for use through the SDK's network APIs.
     public let gateway: String
     /// The phone's address on the link, when the join reports it.
     public let phoneIpv4: String?
@@ -127,19 +128,25 @@ public struct GlassesWifiHoldOptions {
     public let onPermissionRequired: (@MainActor (String) -> Void)?
     /// Narration for a consumer that shows its steps.
     public let report: (@MainActor (String) -> Void)?
+    /// This holder needs the phone's own internet while it holds the link (a call, a live stream to
+    /// the cloud). A bring-up for it never joins the glasses' hotspot when that would leave the
+    /// phone with no internet at all: it fails with `HOTSPOT_LEAVES_NO_INTERNET` instead.
+    public let needsPhoneInternet: Bool
 
     public init(
         consumer: String,
         purpose: GlassesWifiPurpose = .outgoingClient,
         beforeJoin: (@MainActor (String) async throws -> Void)? = nil,
         onPermissionRequired: (@MainActor (String) -> Void)? = nil,
-        report: (@MainActor (String) -> Void)? = nil
+        report: (@MainActor (String) -> Void)? = nil,
+        needsPhoneInternet: Bool = false
     ) {
         self.consumer = consumer
         self.purpose = purpose
         self.beforeJoin = beforeJoin
         self.onPermissionRequired = onPermissionRequired
         self.report = report
+        self.needsPhoneInternet = needsPhoneInternet
     }
 }
 

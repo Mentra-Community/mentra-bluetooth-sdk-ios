@@ -26,20 +26,15 @@ struct MentraLiveDevice {
 }
 
 struct BlePhotoTransfer {
-    /// A deferred photo's preview, of this size.
+    /// A deferred photo's preview.
     var preview = false
-    var previewWidth: Int?
-    var previewHeight: Int?
     /// The photo stays on the phone as a file instead of being uploaded.
     var localFile = false
     let bleImgId: String
     let requestId: String
     let webhookUrl: String
     var authToken: String?
-    var session: MentraLiveFileTransferSession?
     let phoneStartTime: Date
-    var bleTransferStartTime: Date?
-    var glassesCompressionDurationMs: Int64 = 0
 
     init(bleImgId: String, requestId: String, webhookUrl: String) {
         self.bleImgId = bleImgId
@@ -78,7 +73,6 @@ final class BleIncidentLogRelayEntry {
     let kind: BleIncidentLogRelayKind
     let reservedAt: TimeInterval
     let tokenOwner: String?
-    var session: MentraLiveFileTransferSession?
 
     init(
         fileBaseKey: String, incidentId: String, apiBaseUrl: String, kind: BleIncidentLogRelayKind,
@@ -838,6 +832,8 @@ class MentraLiveBase: NSObject, SGCManager {
         }
     }
 
+    let wifiLanCapability = GlassesLanCapability()
+    var lanStatus: (([String: Any]) -> Void)?
     var wifiAdbAdmission: WifiAdbAdmission?
     var connectionState: String = ConnTypes.DISCONNECTED
 
@@ -845,6 +841,7 @@ class MentraLiveBase: NSObject, SGCManager {
     private func updateConnectionState(_ state: String) {
         if state == ConnTypes.DISCONNECTED {
             versionInfoRequestSession = nil
+            wifiLanCapability.reset()
             endBleNotificationSession()
             // Device identity is session-bound. Clear it on disconnect so a previous pair's
             // identifiers cannot be associated with the next connection. Connect must NOT clear
@@ -1011,7 +1008,6 @@ class MentraLiveBase: NSObject, SGCManager {
     // NEW: File transfer properties
     private var fileReadCharacteristic: CBCharacteristic?
     private var fileWriteCharacteristic: CBCharacteristic?
-    private var activeFileTransfers = [String: MentraLiveFileTransferSession]()
     var blePhotoTransfers = [String: BlePhotoTransfer]()
     private var lastBleImgNumber = 0
     private let bleImgIdLock = NSLock()
@@ -1243,13 +1239,17 @@ class MentraLiveBase: NSObject, SGCManager {
         didSet { publishConnected() }
     }
 
-    /// Whether this Bluetooth session carries messages to the ASG client of glasses that don't
-    /// speak the glasses messages (Mentra Live), readable off the main actor by the transport.
+    /// Whether this Bluetooth session carries messages to the ASG client of Mentra Live, inside
+    /// K900 messages, readable off the main actor by the transport.
     private nonisolated let ownLinkState = LockedValue(false)
+
+    /// Stops this device hearing the glasses' events; set by the device that listens.
+    var stopGlassesEvents: () -> Void = {}
 
     private func updateOwnLink() {
         let ready = ownLinkCarriesAsgMessages && connectionState == ConnTypes.CONNECTED && fullyBooted
-        ownLinkState.swap(ready)
+        // Mentra Live's Bluetooth link for the glasses messages comes up or goes down with it.
+        if ownLinkState.swap(ready) != ready { GlassesTransport.shared.linkChanged() }
     }
 
     /// The glasses are connected while this Bluetooth session is ready, or while the glasses
@@ -1321,6 +1321,12 @@ class MentraLiveBase: NSObject, SGCManager {
         // Files to the ASG client go over Wi-Fi; the BES firmware over the BES update channel.
         transport.setFileLinks(Nodes.asg, [TransportWifiLink.shared])
         transport.setFileLinks(Nodes.bes, [BesUpdateFileLink(glasses: self)])
+        transport.incomingFiles.onStart = { [weak self] name in
+            DispatchQueue.main.async { self?.reportPhotoTransferring(name) }
+        }
+        transport.deviceFiles = { [weak self] name, data in
+            DispatchQueue.main.async { self?.handleGlassesFile(name, data) }
+        }
 
         UserDefaults.standard.removeObject(forKey: Self.retiredSecurePairingNamesKey)
         restorePairingState()
@@ -2897,9 +2903,11 @@ class MentraLiveBase: NSObject, SGCManager {
             Bridge.log("LIVE: Rejected unsupported compact wire form")
             return
         }
-        // Log ALL incoming JSON objects for debugging
-        // Bridge.log("LIVE: DEBUG: processJsonObject: \(json)")
-        BleTraceLogger.logJson(direction: "glasses_to_phone", layer: "sdk_ble_event", payload: json)
+        // Opaque fragments may contain a LAN session credential before reassembly.
+        if (json["C"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).first != "{",
+           json["type"] as? String != "wifi_lan_status", !MessageChunker.isChunkedMessage(json) {
+            BleTraceLogger.logJson(direction: "glasses_to_phone", layer: "sdk_ble_event", payload: json)
+        }
 
         if MessageChunker.isChunkedMessage(json) {
             processChunkedJsonObject(json)
@@ -3035,6 +3043,9 @@ class MentraLiveBase: NSObject, SGCManager {
                 networks: networks,
                 error: (json["error"] as? String).flatMap { $0.isEmpty ? nil : $0 }
             )
+
+        case "wifi_lan_status":
+            lanStatus?(json)
 
         case "hotspot_status_update", MessageType.hotspot.rawValue:
             let enabled = json["hotspot_enabled"] as? Bool ?? false
@@ -3283,20 +3294,15 @@ class MentraLiveBase: NSObject, SGCManager {
             // Handle IMU-related responses
             handleImuResponse(json)
 
-        case "ble_photo_ready":
-            processBlePhotoReady(json)
-
         case "ble_photo_complete":
             processBlePhotoComplete(json)
 
-        case "file_announce":
-            handleFileTransferAnnouncement(json)
-
-        case "transfer_timeout":
-            handleTransferTimeout(json)
-
-        case "transfer_failed":
-            handleTransferFailed(json)
+        case Self.k900GlassesMessage:
+            if let envelope = json["envelope"] as? [String: Any],
+               let text = try? JSONSerialization.data(withJSONObject: envelope)
+            {
+                GlassesTransport.shared.receive(String(decoding: text, as: UTF8.self), on: k900MessageLink)
+            }
 
         case "mtk_update_complete":
             Bridge.log("💾 Received MTK update complete from ASG client")
@@ -4214,6 +4220,8 @@ class MentraLiveBase: NSObject, SGCManager {
             "id=\(connectedPeripheral?.identifier.uuidString ?? "-") name=\(connectedPeripheral?.name ?? "-") gatt=\(txCharacteristic != nil)"
         )
         Bridge.log("LIVE: 🎉 Received glasses_ready message - SOC is booted and ready!")
+        // The glasses messages reach these glasses now.
+        if let id = connectedPeripheral?.identifier.uuidString { GlassesTransport.shared.peer(id) }
 
         stopReadinessCheckLoop()
         advertiseFilePayloadCapabilityToBes()
@@ -4242,6 +4250,7 @@ class MentraLiveBase: NSObject, SGCManager {
         // Perform SOC-dependent initialization
         requestBatteryStatus()
         requestWifiStatus()
+        wifiLanCapability.reset()
         versionInfoRequestSession = UUID()
         requestVersionInfoUntilAnswered(session: versionInfoRequestSession!, attempt: 0)
         sendCoreTokenToAsgClient()
@@ -4437,36 +4446,6 @@ class MentraLiveBase: NSObject, SGCManager {
 
     // MARK: - BLE Photo Transfer Handlers
 
-    private func processBlePhotoReady(_ json: [String: Any]) {
-        let bleImgId = json["bleImgId"] as? String ?? ""
-        let requestId = json["requestId"] as? String ?? ""
-        let compressionDurationMs = json["compressionDurationMs"] as? Int64 ?? 0
-        if json["deferred"] as? Bool == true, !bleImgId.isEmpty, !requestId.isEmpty, blePhotoTransfers[bleImgId] == nil {
-            // A deferred photo's preview or full photo: the glasses name the file, and a restart or
-            // reconnect since the request doesn't matter. A repeated ready message keeps the packets.
-            var transfer = BlePhotoTransfer(bleImgId: bleImgId, requestId: requestId, webhookUrl: "")
-            transfer.preview = json["preview"] as? Bool == true
-            transfer.localFile = !transfer.preview
-            transfer.previewWidth = (json["width"] as? NSNumber)?.intValue
-            transfer.previewHeight = (json["height"] as? NSNumber)?.intValue
-            blePhotoTransfers[bleImgId] = transfer
-        }
-
-        Bridge.log(
-            "LIVE: 📸 BLE photo ready notification: bleImgId=\(bleImgId), requestId=\(requestId)"
-        )
-
-        // Update the transfer with glasses compression duration
-        if var transfer = blePhotoTransfers[bleImgId] {
-            transfer.glassesCompressionDurationMs = compressionDurationMs
-            transfer.bleTransferStartTime = Date() // BLE transfer starts now
-            blePhotoTransfers[bleImgId] = transfer
-            Bridge.log("LIVE: ⏱️ Glasses compression took: \(compressionDurationMs)ms")
-        } else {
-            Bridge.log("LIVE: Received ble_photo_ready for unknown transfer: \(bleImgId)")
-        }
-    }
-
     private func processBlePhotoComplete(_ json: [String: Any]) {
         let bleRequestId = json["requestId"] as? String ?? ""
         let bleBleImgId = json["bleImgId"] as? String ?? ""
@@ -4485,311 +4464,72 @@ class MentraLiveBase: NSObject, SGCManager {
         }
     }
 
-    private func handleFileTransferAnnouncement(_ json: [String: Any]) {
-        let fileName = json["fileName"] as? String ?? ""
-        let totalPackets = json["totalPackets"] as? Int ?? 0
-        let fileSize = json["fileSize"] as? Int ?? 0
-
-        guard !fileName.isEmpty, totalPackets > 0 else {
-            Bridge.log("LIVE: 📢 Invalid file transfer announcement: \(json)")
-            return
-        }
-
-        Bridge.log(
-            "LIVE: 📢 File transfer announcement: \(fileName), \(totalPackets) packets, \(fileSize) bytes"
-        )
-
-        if var existing = activeFileTransfers[fileName] {
-            Bridge.log("LIVE: 📢 Restart detected - clearing existing session for \(fileName)")
-            Bridge.log(
-                "LIVE: 📊 Previous session had \(existing.receivedPackets.count)/\(existing.totalPackets) packets"
-            )
-            activeFileTransfers.removeValue(forKey: fileName)
-        }
-
-        var session = MentraLiveFileTransferSession(
-            fileName: fileName, fileSize: fileSize, announcedPackets: totalPackets
-        )
-        session.isAnnounced = true
-        activeFileTransfers[fileName] = session
-
-        let bleImgId = MentraLiveFileRouting.idBeforeFirstDot(fileName)
-        if var bleTransfer = blePhotoTransfers[bleImgId] {
-            var bleSession =
-                bleTransfer.session
-                    ?? MentraLiveFileTransferSession(
-                        fileName: fileName, fileSize: fileSize, announcedPackets: totalPackets
-                    )
-            bleSession.updateAnnouncedPackets(totalPackets)
-            bleTransfer.session = bleSession
-            blePhotoTransfers[bleImgId] = bleTransfer
-        }
-    }
-
-    private func handleTransferTimeout(_ json: [String: Any]) {
-        let fileName = json["fileName"] as? String ?? ""
-        guard !fileName.isEmpty else {
-            Bridge.log("LIVE: ⏰ Transfer timeout notification missing fileName: \(json)")
-            return
-        }
-
-        Bridge.log("LIVE: ⏰ Transfer timeout for: \(fileName)")
-
-        activeFileTransfers.removeValue(forKey: fileName)
-
-        let bleImgId = MentraLiveFileRouting.idBeforeFirstDot(fileName)
-        if let transfer = blePhotoTransfers.removeValue(forKey: bleImgId) {
-            Bridge.log("LIVE: 🧹 Cleaned up timed out BLE photo transfer for: \(bleImgId)")
-            Bridge.sendPhotoError(
-                requestId: transfer.requestId, errorCode: "TRANSFER_TIMEOUT",
-                errorMessage: "Transfer timed out for: \(fileName)"
-            )
-        }
-        if bleIncidentLogRelays.removeValue(forKey: bleImgId) != nil {
-            Bridge.log("LIVE: 🧹 Cleaned up timed out BLE incident log relay for: \(bleImgId)")
-        }
-    }
-
-    private func handleTransferFailed(_ json: [String: Any]) {
-        let fileName = json["fileName"] as? String ?? ""
-        let reason = json["reason"] as? String ?? "unknown"
-        let requestId = json["requestId"] as? String ?? ""
-
-        guard !fileName.isEmpty else {
-            Bridge.log("LIVE: ❌ Transfer failed notification missing fileName: \(json)")
-            Bridge.sendPhotoError(
-                requestId: requestId, errorCode: "FILE_NAME_MISSING",
-                errorMessage: "Transfer failed fileName is missing"
-            )
-            return
-        }
-
-        Bridge.log("LIVE: ❌ Transfer failed for: \(fileName) (reason: \(reason))")
-        let bleImgId = MentraLiveFileRouting.idBeforeFirstDot(fileName)
-        let transfer = blePhotoTransfers[bleImgId]
-        let effectiveRequestId = requestId.isEmpty ? transfer?.requestId ?? "" : requestId
-        Bridge.sendPhotoError(
-            requestId: effectiveRequestId, errorCode: "TRANSFER_FAILED",
-            errorMessage: "Transfer failed for: \(fileName) (reason: \(reason))"
-        )
-
-        if let session = activeFileTransfers.removeValue(forKey: fileName) {
-            Bridge.log(
-                "LIVE: 📊 Transfer stats - Received: \(session.receivedPackets.count)/\(session.totalPackets) packets"
-            )
-        }
-
-        if let transfer = blePhotoTransfers.removeValue(forKey: bleImgId) {
-            Bridge.log(
-                "LIVE: 🧹 Cleaned up failed BLE photo transfer for: \(bleImgId) (requestId: \(transfer.requestId))"
-            )
-        }
-        if bleIncidentLogRelays.removeValue(forKey: bleImgId) != nil {
-            Bridge.log("LIVE: 🧹 Cleaned up failed BLE incident log relay for: \(bleImgId)")
-        }
-    }
-
-    // requestMissingPackets() removed - no longer used with ACK system
-    // Phone now sends transfer_complete with success=false to trigger full retry
-
     // MARK: - File Transfer Processing
 
+    /// The K900 name of the file the packets below belong to: each file has its own.
+    private var filePacketsFile = ""
+    /// The packet index the file needs next.
+    private var filePacketsNext = 0
+
+    /// A K900 file packet, Mentra Live's Bluetooth file link: its data, in order, to the
+    /// transport's receiver. A repeated or
+    /// out-of-order packet is dropped; the receiver's checks fail a file that misses one.
     private func processFilePacket(_ packetInfo: K900Codec.FilePacketInfo) {
-        //    Bridge.log("📦 Processing file packet: \(packetInfo.fileName) [\(packetInfo.packIndex)/\(((packetInfo.fileSize + K900Codec.FILE_PACK_SIZE - 1) / K900Codec.FILE_PACK_SIZE - 1))] (\(packetInfo.packSize) bytes)")
-
-        // Check if this is a BLE photo transfer we're tracking
-        let bleImgId = MentraLiveFileRouting.idBeforeLastDot(packetInfo.fileName)
-
-        if let incidentRelay = bleIncidentLogRelays[bleImgId] {
-            if K900Codec.shouldLogFilePacket(packetInfo) {
-                Bridge.log("LIVE: 📦 BLE incident log relay packet for: \(bleImgId)")
-            }
-
-            if incidentRelay.session == nil {
-                activeFileTransfers.removeValue(forKey: packetInfo.fileName)
-                var session = MentraLiveFileTransferSession(
-                    fileName: packetInfo.fileName, fileSize: Int(packetInfo.fileSize), flags: packetInfo.flags
-                )
-                session.recalculateTotalPackets(actualPackSize: Int(packetInfo.packSize))
-                incidentRelay.session = session
-                Bridge.log(
-                    "LIVE: 📦 Started BLE incident log transfer: \(packetInfo.fileName) (\(packetInfo.fileSize) bytes, \(session.totalPackets) packets)"
-                )
-            }
-
-            guard var session = incidentRelay.session else { return }
-
-            let added = session.addPacket(Int(packetInfo.packIndex), data: packetInfo.data)
-            incidentRelay.session = session
-
-            switch MentraLiveFileRouting.packetOutcome(session, added: added, packIndex: Int(packetInfo.packIndex)) {
-            case .complete:
-                if let payload = session.assembleFile() {
-                    uploadBleIncidentLogRelay(
-                        relay: incidentRelay, fileName: packetInfo.fileName, data: payload
-                    )
-                } else {
-                    sendTransferCompleteConfirmation(fileName: packetInfo.fileName, success: false)
-                    // Keep relay entry for glasses retry after transfer_complete:false.
-                    incidentRelay.session = nil
-                }
-            case let .incomplete(missing):
-                Bridge.log(
-                    "LIVE: ❌ BLE incident log transfer incomplete. Missing \(missing.count) packets"
-                )
-                sendTransferCompleteConfirmation(fileName: packetInfo.fileName, success: false)
-                // Keep relay entry for glasses retry after transfer_complete:false.
-                incidentRelay.session = nil
-            case .notAdded, .inProgress:
-                break
-            }
-
+        let files = GlassesTransport.shared.incomingFiles
+        if packetInfo.fileName != filePacketsFile {
+            files.linkClosed(GlassesTransport.bluetooth)
+            filePacketsFile = packetInfo.fileName
+            filePacketsNext = 0
+        }
+        guard Int(packetInfo.packIndex) == filePacketsNext else {
+            Bridge.log("LIVE: 📦 File packet \(packetInfo.packIndex) of \(packetInfo.fileName) dropped: \(filePacketsNext) is next")
             return
         }
+        filePacketsNext += 1
+        files.add(GlassesTransport.bluetooth, [UInt8](packetInfo.data))
+    }
 
-        if var photoTransfer = blePhotoTransfers[bleImgId] {
-            // This is a BLE photo transfer
-            if K900Codec.shouldLogFilePacket(packetInfo) {
-                Bridge.log("📦 BLE photo transfer packet for requestId: \(photoTransfer.requestId)")
-            }
+    /// A whole, checked file from the glasses, over whichever link carried it: to its photo,
+    /// incident relay or the received files.
+    private func handleGlassesFile(_ fileName: String, _ data: Data) {
+        let id = MentraLiveFileRouting.idWithoutPathExtension(fileName)
+        if let relay = bleIncidentLogRelays[id] {
+            uploadBleIncidentLogRelay(relay: relay, fileName: fileName, data: data)
+        } else if let photo = photo(of: fileName) {
+            blePhotoTransfers[id] = nil
+            processAndUploadBlePhoto(photo, imageData: data)
+        } else {
+            saveReceivedFile(fileName: fileName, fileData: data, fileType: 0)
+        }
+    }
 
-            // Get or create session for this transfer
-            if photoTransfer.session == nil {
-                var session = MentraLiveFileTransferSession(
-                    fileName: packetInfo.fileName,
-                    fileSize: Int(packetInfo.fileSize), flags: packetInfo.flags
-                )
-                session.recalculateTotalPackets(actualPackSize: Int(packetInfo.packSize))
-                photoTransfer.session = session
-                blePhotoTransfers[bleImgId] = photoTransfer
-                Bridge.log(
-                    "📦 Started BLE photo transfer: \(packetInfo.fileName) (\(packetInfo.fileSize) bytes, \(session.totalPackets) packets)"
-                )
-            }
+    /// The K900 JSON message that carries one glasses-messages envelope on Mentra Live.
+    static let k900GlassesMessage = "glasses_message"
 
-            // Add packet to session
-            if var session = photoTransfer.session {
-                let added = session.addPacket(Int(packetInfo.packIndex), data: packetInfo.data)
-                photoTransfer.session = session
-                blePhotoTransfers[bleImgId] = photoTransfer
+    /// Mentra Live's Bluetooth link for the glasses messages: each envelope inside one K900 JSON
+    /// message, {"type": "glasses_message", "envelope": {…}}, both ways. Up while this
+    /// Bluetooth session carries the ASG client's messages.
+    lazy var k900MessageLink = K900MessageLink(glasses: self, up: ownLinkState)
 
-                switch MentraLiveFileRouting.packetOutcome(session, added: added, packIndex: Int(packetInfo.packIndex)) {
-                case .complete:
-                    let transferEndTime = Date()
-                    let totalDuration =
-                        transferEndTime.timeIntervalSince(photoTransfer.phoneStartTime) * 1000
-                    let bleTransferDuration =
-                        photoTransfer.bleTransferStartTime != nil
-                            ? transferEndTime.timeIntervalSince(photoTransfer.bleTransferStartTime!)
-                            * 1000 : 0
+    final class K900MessageLink: MessageLink {
+        let name = GlassesTransport.bluetooth
+        private weak var glasses: MentraLiveBase?
+        private let up: LockedValue<Bool>
 
-                    Bridge.log("✅ BLE photo transfer complete: \(packetInfo.fileName)")
-                    Bridge.log(
-                        "⏱️ Total duration (request to complete): \(Int(totalDuration))ms"
-                    )
-                    Bridge.log(
-                        "⏱️ Glasses compression: \(photoTransfer.glassesCompressionDurationMs)ms"
-                    )
-                    if bleTransferDuration > 0 {
-                        Bridge.log("⏱️ BLE transfer duration: \(Int(bleTransferDuration))ms")
-                        Bridge.log(
-                            "📊 Transfer rate: \(Int(packetInfo.fileSize) * 1000 / Int(bleTransferDuration)) bytes/sec"
-                        )
-                    }
-
-                    if let imageData = session.assembleFile() {
-                        processAndUploadBlePhoto(photoTransfer, imageData: imageData)
-                    }
-
-                    sendTransferCompleteConfirmation(
-                        fileName: packetInfo.fileName, success: true
-                    )
-                    blePhotoTransfers.removeValue(forKey: bleImgId)
-                case let .incomplete(missingPackets):
-                    Bridge.log(
-                        "❌ BLE photo transfer incomplete after final packet. Missing \(missingPackets.count) packets: \(missingPackets)"
-                    )
-                    Bridge.log("❌ Telling glasses to retry entire transfer")
-
-                    // Tell glasses transfer failed, they will retry. Keep the photo
-                    // transfer entry so the retry maps back to the original requestId.
-                    sendTransferCompleteConfirmation(
-                        fileName: packetInfo.fileName, success: false
-                    )
-                    photoTransfer.session = nil
-                    blePhotoTransfers[bleImgId] = photoTransfer
-                case .notAdded, .inProgress:
-                    break
-                }
-            }
-
-            return
+        init(glasses: MentraLiveBase, up: LockedValue<Bool>) {
+            self.glasses = glasses
+            self.up = up
         }
 
-        // Regular file transfer (not a BLE photo)
-        var session = activeFileTransfers[packetInfo.fileName]
-        if session == nil {
-            // New file transfer
-            session = MentraLiveFileTransferSession(
-                fileName: packetInfo.fileName, fileSize: Int(packetInfo.fileSize), flags: packetInfo.flags
-            )
-            session?.recalculateTotalPackets(actualPackSize: Int(packetInfo.packSize))
-            activeFileTransfers[packetInfo.fileName] = session
+        func isUp() -> Bool { up.get() }
 
-            Bridge.log(
-                "LIVE: 📦 Started new file transfer: \(packetInfo.fileName) (\(packetInfo.fileSize) bytes, \(session!.totalPackets) packets)"
-            )
-        }
-
-        // Add packet to session
-        if var sess = session {
-            let added = sess.addPacket(Int(packetInfo.packIndex), data: packetInfo.data)
-            activeFileTransfers[packetInfo.fileName] = sess
-
-            let outcome = MentraLiveFileRouting.packetOutcome(sess, added: added, packIndex: Int(packetInfo.packIndex))
-            if added, K900Codec.shouldLogFilePacket(packetInfo) {
-                Bridge.log(
-                    "LIVE: 📦 Packet \(packetInfo.packIndex) received successfully (BES will auto-ACK)"
-                )
+        /// The transport calls it from any thread: the message is queued on the main thread.
+        func send(_ frame: String) -> Bool {
+            guard let envelope = try? JSONSerialization.jsonObject(with: Data(frame.utf8)) else { return false }
+            DispatchQueue.main.async { [weak glasses] in
+                glasses?.sendJson(["type": MentraLiveBase.k900GlassesMessage, "envelope": envelope], requireAck: false)
             }
-            switch outcome {
-            case .complete:
-                Bridge.log("LIVE: 📦 File transfer complete: \(packetInfo.fileName)")
-
-                if MentraLiveIncidentPolicy.isRelayFileName(packetInfo.fileName) {
-                    // No relay registered (e.g. the app restarted mid-relay): nothing reached
-                    // Cloud, so success would make the glasses mark the incident uploaded.
-                    Bridge.log("LIVE: Incident log relay without a registered report: \(packetInfo.fileName)")
-                    sendTransferCompleteConfirmation(fileName: packetInfo.fileName, success: false)
-                    activeFileTransfers.removeValue(forKey: packetInfo.fileName)
-                    return
-                }
-
-                if let fileData = sess.assembleFile() {
-                    saveReceivedFile(
-                        fileName: packetInfo.fileName, fileData: fileData,
-                        fileType: packetInfo.fileType
-                    )
-                }
-
-                sendTransferCompleteConfirmation(fileName: packetInfo.fileName, success: true)
-                activeFileTransfers.removeValue(forKey: packetInfo.fileName)
-            case let .incomplete(missingPackets):
-                Bridge.log(
-                    "LIVE: ❌ File transfer incomplete after final packet. Missing \(missingPackets.count) packets: \(missingPackets)"
-                )
-                Bridge.log("LIVE: ❌ Telling glasses to retry entire transfer")
-
-                // Tell glasses transfer failed, they will retry
-                sendTransferCompleteConfirmation(
-                    fileName: packetInfo.fileName, success: false
-                )
-                activeFileTransfers.removeValue(forKey: packetInfo.fileName)
-            case .notAdded:
-                Bridge.log("LIVE: 📦 Duplicate or invalid packet: \(packetInfo.packIndex)")
-            case .inProgress:
-                break
-            }
+            return true
         }
     }
 
@@ -4882,7 +4622,6 @@ class MentraLiveBase: NSObject, SGCManager {
         // then resumes from disk instead of stranding an already-acknowledged incident. With no
         // durable copy, the glasses keep theirs and retry.
         guard persistHeldBes(held) else {
-            relay.session = nil
             sendTransferCompleteConfirmation(fileName: fileName, success: false)
             return
         }
@@ -4897,18 +4636,17 @@ class MentraLiveBase: NSObject, SGCManager {
         Bridge.log("LIVE: Saved BES log until the MTK log is uploaded: \(relay.incidentId)")
     }
 
-    private func mtkTransferInProgress(_ incidentId: String) -> Bool {
-        for relay in bleIncidentLogRelays.values {
-            if relay.incidentId != incidentId || relay.kind != .logcat { continue }
-            guard let session = relay.session else { return false }
-            return !session.isComplete
-        }
-        return false
+    /// Whether the MTK log of `incidentId` is the file coming from the glasses now.
+    private func mtkFileComing(_ incidentId: String) -> Bool {
+        guard let coming = GlassesTransport.shared.incomingFiles.receiving(),
+              let relay = bleIncidentLogRelays[MentraLiveFileRouting.idWithoutPathExtension(coming)]
+        else { return false }
+        return relay.incidentId == incidentId && relay.kind == .logcat
     }
 
     private func flushHeldBesIfMtkMissing(_ incidentId: String) {
         guard let held = heldBesLogs[incidentId], !held.uploadStarted else { return }
-        if incidentRelayClock() - held.savedAt < besMtkWaitMaxSeconds, mtkTransferInProgress(incidentId) {
+        if incidentRelayClock() - held.savedAt < besMtkWaitMaxSeconds, mtkFileComing(incidentId) {
             let again = DispatchWorkItem { [weak self] in
                 self?.flushHeldBesIfMtkMissing(incidentId)
             }
@@ -4924,9 +4662,6 @@ class MentraLiveBase: NSObject, SGCManager {
     ) {
         if !success {
             // Keep the saved BES bytes. The glasses retry the MTK file; it is uploaded first.
-            if let existing = bleIncidentLogRelays[relay.fileBaseKey] {
-                existing.session = nil
-            }
             sendTransferCompleteConfirmation(fileName: fileName, success: false)
             return
         }
@@ -5132,12 +4867,36 @@ class MentraLiveBase: NSObject, SGCManager {
         }.resume()
     }
 
+    /// The photo the glasses' file `name` carries, or nil: a deferred photo's preview or full size,
+    /// which names its request (`preview/<request>`, `photo/<request>`), or one the phone named.
+    func photo(of name: String) -> BlePhotoTransfer? {
+        let parts = name.split(separator: "/", maxSplits: 1).map(String.init)
+        guard parts.count == 2, parts[0] == "preview" || parts[0] == "photo" else {
+            return blePhotoTransfers[MentraLiveFileRouting.idWithoutPathExtension(name)]
+        }
+        var photo = BlePhotoTransfer(bleImgId: name, requestId: parts[1], webhookUrl: "")
+        photo.preview = parts[0] == "preview"
+        photo.localFile = !photo.preview
+        return photo
+    }
+
+    /// The glasses' file `name` started: a photo is `transferring`; a preview says nothing.
+    func reportPhotoTransferring(_ name: String) {
+        guard let photo = photo(of: name), !photo.preview else { return }
+        emitPhotoStatus([
+            "requestId": photo.requestId, "status": "transferring",
+            "timestamp": Int64(Date().timeIntervalSince1970 * 1000),
+        ])
+    }
+
     func processAndUploadBlePhoto(_ transfer: BlePhotoTransfer, imageData: Data) {
         if transfer.preview {
+            let source = CGImageSourceCreateWithData(imageData as CFData, nil)
+            let size = source.flatMap { CGImageSourceCopyPropertiesAtIndex($0, 0, nil) as? [CFString: Any] }
             let preview = PhotoPreview(
                 url: "data:image/jpeg;base64," + imageData.base64EncodedString(),
-                width: transfer.previewWidth,
-                height: transfer.previewHeight
+                width: size?[kCGImagePropertyPixelWidth] as? Int,
+                height: size?[kCGImagePropertyPixelHeight] as? Int
             )
             Bridge.sendTypedMessage("photo_preview", body: preview.values.merging(["requestId": transfer.requestId]) { $1 })
             return
@@ -5726,6 +5485,7 @@ class MentraLiveBase: NSObject, SGCManager {
     /// What the glasses' service app supports, from the version_info that speaks for it.
     func applyAppCapabilities(_ fields: [String: Any]) {
         guard let capabilities = GlassesAppCapabilities(fields: fields) else { return }
+        wifiLanCapability.report(fields["wifi_lan_version"] as? Int == 1)
         DeviceStore.shared.apply("glasses", "deferredPhotosVersion", capabilities.deferredPhotos)
         DeviceStore.shared.apply("glasses", "hotspotOtaVersion", capabilities.hotspotOta)
     }
@@ -6351,6 +6111,7 @@ class MentraLiveBase: NSObject, SGCManager {
     private func destroy() {
         // Nothing waiting for these glasses may reach the next ones.
         GlassesTransport.shared.peer(nil)
+        stopGlassesEvents()
         pairFlow(
             "destroy",
             "name=\(connectedPeripheral?.name ?? "-") id=\(connectedPeripheral?.identifier.uuidString ?? "-") scanning=\(isScanning)"
@@ -7196,11 +6957,18 @@ extension MentraLiveBase {
     /// Post-clamp tuning the glasses report as in force. Forwarded verbatim so
     /// the screen can show the applied value next to the requested one.
     private func handleMicTuningState(_ body: [String: Any], live2: Bool) {
-        var state: [String: Any] = [:]
-        for field in Self.micTuningFields {
-            if let number = body[live2 ? field.live2 : field.name] as? NSNumber {
-                state[field.name] = number.intValue
+        func fields(_ payload: [String: Any]) -> [String: Any] {
+            var values: [String: Any] = [:]
+            for field in Self.micTuningFields {
+                if let number = payload[live2 ? field.live2 : field.name] as? NSNumber {
+                    values[field.name] = number.intValue
+                }
             }
+            return values
+        }
+        var state = fields(body)
+        if let defaults = body["defaults"] as? [String: Any] {
+            state["defaults"] = fields(defaults)
         }
         let generation = (body[live2 ? "generation" : "gen"] as? NSNumber)?.intValue ?? 0
         state["generation"] = generation

@@ -36,12 +36,24 @@ protocol TransportFileLink: AnyObject, Sendable {
 /// reachable. The Swift port of the Android SDK's `transport/GlassesTransport.kt`, with the same
 /// cases (test-cases/glasses-transport.json).
 ///
-/// Files go whole over the first link to their node that is up and carries them, waiting up to
-/// `fileWaitMs` for one. A link that failed a file is passed over until a link changes.
+/// The transport owns each route, by type of send: messages take `messageRoute`, files
+/// `fileRoute`, the first link up in the list. Devices only say which links reach a node; no
+/// feature picks a link. Files go whole over the first link to their node that is up and carries
+/// them, waiting up to `fileWaitMs` for one. A link that failed a file is passed over until a link
+/// changes. Files from the glasses arrive in `incomingFiles`, whichever link carried their bytes.
 final class GlassesTransport: @unchecked Sendable {
     static let bluetooth = "bluetooth"
     static let wifi = "wifi"
     static let besUpdate = "bes-update"
+    /// Messages' route by priority: Bluetooth, then Wi-Fi while Bluetooth is down.
+    static let messageRoute = [bluetooth, wifi]
+    /// Files' route by priority, both directions: Wi-Fi, then Bluetooth while Wi-Fi is down.
+    static let fileRoute = [wifi, bluetooth]
+
+    /// A link's place in `route`; one not in it (the BES update channel) comes last.
+    private static func routeIndex(_ route: [String], _ name: String) -> Int {
+        route.firstIndex(of: name) ?? route.count
+    }
 
     private final class FileSend: @unchecked Sendable {
         let to: String
@@ -70,6 +82,8 @@ final class GlassesTransport: @unchecked Sendable {
 
     /// The phone's node: messages and requests to the glasses' nodes.
     let messages: MessageNode
+    /// Files from the glasses: one receiver for every link's file bytes.
+    let incomingFiles: IncomingFiles
     let clock: MessageClock
     private let fileWaitMs: Int64
     private let fileLookMs: Int64
@@ -86,12 +100,67 @@ final class GlassesTransport: @unchecked Sendable {
     /// the glasses messages (Mentra Live): set by the device that connects them.
     var ownLinkReady: () -> Bool = { false }
 
+    /// The name prefix of gallery media from the glasses: `gallery/<their gallery name>`.
+    static let galleryFiles = "gallery/"
+
+    /// An incoming file as `appFiles` hears it: `path` is set once it arrived whole and checked.
+    struct AppFile {
+        let name: String
+        let received: Int64
+        let size: Int64
+        let path: String?
+        let sha256: String?
+    }
+
+    /// Gallery media (files named `galleryFiles`…), which the app's gallery sync takes: their
+    /// progress, then the whole file, which is then the listener's. Without a listener they're refused.
+    var appFiles: ((AppFile) -> Void)? {
+        get { lock.withLock { appFileListener } }
+        set { lock.withLock { appFileListener = newValue } }
+    }
+
+    /// Every other file from the glasses, whole and checked, as bytes: the connected device's.
+    var deviceFiles: (String, Data) -> Void {
+        get { lock.withLock { deviceFileListener } }
+        set { lock.withLock { deviceFileListener = newValue } }
+    }
+
+    private var appFileListener: ((AppFile) -> Void)?
+    private var deviceFileListener: (String, Data) -> Void = { _, _ in }
+
     init(clock: MessageClock, fileWaitMs: Int64 = 180_000, fileLookMs: Int64 = 3000, ses: Int64? = nil) {
         self.clock = clock
         self.fileWaitMs = fileWaitMs
         self.fileLookMs = fileLookMs
         messages = ses.map { MessageNode(self: Nodes.phone, clock: clock, ses: $0) } ?? MessageNode(self: Nodes.phone, clock: clock)
         messages.onUnhandled = { type, from, id in Bridge.log(MessageNode.unhandledLine(type, from, id)) }
+        let node = messages
+        incomingFiles = IncomingFiles(clock: clock) { link, id, code in
+            var body: [String: Any] = ["id": id]
+            if let code { body["code"] = code }
+            // On the link that carried the file: the glasses wait for it before the next one.
+            node.send(Nodes.asg, MessageType.fileResult.rawValue, body, options: MessageNode.Options(link: link)) { _ in }
+        }
+        incomingFiles.onProgress = { [weak self] name, received, size in
+            guard name.hasPrefix(Self.galleryFiles) else { return }
+            self?.appFiles?(AppFile(name: name, received: received, size: size, path: nil, sha256: nil))
+        }
+        incomingFiles.onFile = { [weak self] name, file, sha256 in
+            guard let self else { return false }
+            if name.hasPrefix("rtc-offer-") {
+                return LocalRtcSignaling.receive(name, file: file, transport: self)
+            }
+            if name.hasPrefix(Self.galleryFiles) {
+                guard let listener = appFiles else { return false }
+                let size = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.int64Value ?? 0
+                listener(AppFile(name: name, received: size, size: size, path: file.path, sha256: sha256))
+                return true
+            }
+            guard let data = try? Data(contentsOf: file) else { return false }
+            try? FileManager.default.removeItem(at: file)
+            deviceFiles(name, data)
+            return true
+        }
     }
 
     /// Whether a message reaches the glasses' ASG client now: over a route of the glasses messages,
@@ -106,15 +175,24 @@ final class GlassesTransport: @unchecked Sendable {
         lock.withLock { reachabilityListener = listener }
     }
 
-    /// The links that reach `to`, first choice first.
-    func setLinks(_ to: String, _ routes: [MessageLink]) {
-        lock.withLock { links[to] = routes }
+    /// The links that carry messages to `to`; they are tried in `messageRoute`'s order.
+    func setLinks(_ to: String, _ links: [MessageLink]) {
+        let routes = Self.ordered(links, Self.messageRoute) { $0.name }
+        lock.withLock { self.links[to] = routes }
         messages.setRoutes(to, routes)
     }
 
-    /// The links that carry files to `to`, first choice first.
-    func setFileLinks(_ to: String, _ routes: [TransportFileLink]) {
+    /// The links that carry files to `to`; they are tried in `fileRoute`'s order.
+    func setFileLinks(_ to: String, _ links: [TransportFileLink]) {
+        let routes = Self.ordered(links, Self.fileRoute) { $0.name }
         lock.withLock { fileLinks[to] = routes }
+    }
+
+    /// `links` in `route`'s order, keeping the given order among equals.
+    private static func ordered<L>(_ links: [L], _ route: [String], _ name: (L) -> String) -> [L] {
+        links.enumerated()
+            .sorted { (routeIndex(route, name($0.element)), $0.offset) < (routeIndex(route, name($1.element)), $1.offset) }
+            .map(\.element)
     }
 
     /// The links up now to `to`, for status.
@@ -255,13 +333,6 @@ final class GlassesTransport: @unchecked Sendable {
 
     private static let versionLock = NSLock()
     private nonisolated(unsafe) static var version = 0
-
-    /// Whether the glasses serve the transport: Mentra Live 2 while connected, and the glasses that
-    /// reported a transport version, until they report another or are forgotten. Bluetooth dropping
-    /// leaves the second: their Wi-Fi link and its socket outlive it.
-    static func glassesServe(liveTwoConnected: Bool, transportVersion: Any?) -> Bool {
-        liveTwoConnected || ((transportVersion as? NSNumber)?.intValue ?? 0) >= 1
-    }
 
     /// The process's one transport to the connected glasses.
     static let shared = GlassesTransport(clock: realClock())
