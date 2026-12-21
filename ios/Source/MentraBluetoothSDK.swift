@@ -305,6 +305,25 @@ public final class MentraBluetoothSDK {
 
     public weak var delegate: MentraBluetoothSDKDelegate?
 
+    /// The glasses' gallery: list the captures on the glasses, fetch their files over the glasses
+    /// transport, and acknowledge them so the glasses move them to their trash. See `GlassesGallery`.
+    public private(set) lazy var gallery = GlassesGallery(transport: GlassesTransport.shared)
+
+    /// The glasses Wi-Fi link: hold it, and reach the glasses over it.
+    public private(set) lazy var glassesWifi: GlassesWifi = {
+        startedGlassesWifi = true
+        let wifi = GlassesWifi(sdk: self)
+        // The transport's Wi-Fi socket rides the link while it is up.
+        let link = TransportWifiLink.shared
+        link.attach(GlassesWifiSockets(network: wifi.network))
+        link.attachFiles(GlassesWifiFiles(wifi: wifi))
+        wifi.addLinkListener { binding in link.linkChanged(binding?.gateway) }
+        link.linkChanged(wifi.link?.gateway)
+        return wifi
+    }()
+
+    private var startedGlassesWifi = false
+
     private let configuration: MentraBluetoothSDKConfiguration
     private var discoveredDeviceNames = Set<String>()
     private var bluetoothAvailabilityListenerId: UUID?
@@ -333,6 +352,12 @@ public final class MentraBluetoothSDK {
     // start with a lower seq reached the glasses' FIFO before this stop.
     private var pendingStreamStop: (streamId: String?, seq: Int, pending: PendingResponse<StreamStatusEvent>)?
     private var pendingGalleryStatus: PendingResponse<GalleryStatusEvent>?
+    private var pendingUnwornPowerOffTimeout: PendingResponse<[String: Any]>?
+    private var pendingUnwornPowerOffTimeoutMs = 0
+    private var unwornPowerOffTimeoutQueue: Task<Void, Never>?
+    /// The last wear status and settings told to the delegate, to tell it only of changes.
+    private var lastWearStatus: WearStatus?
+    private var lastWearSettings: WearSettings?
     private var pendingOtaQuery: PendingResponse<OtaQueryResult>?
     private var pendingOtaStart: PendingResponse<OtaStartAckEvent>?
     private var pendingWifiScan: PendingWifiScan?
@@ -395,6 +420,8 @@ public final class MentraBluetoothSDK {
             }
         }
         DeviceManager.shared.sgc?.replayStreamControlReady()
+        lastWearStatus = WearStore.status()
+        lastWearSettings = WearStore.settings()
         storeListenerId = DeviceStore.shared.store.addListener { [weak self] category, changes in
             Task { @MainActor [weak self] in
                 self?.dispatchStoreUpdate(category, changes)
@@ -478,7 +505,7 @@ public final class MentraBluetoothSDK {
         defaultDeviceApplyGeneration += 1
         let generation = defaultDeviceApplyGeneration
         suppressDefaultDeviceEvents = true
-        DeviceStore.shared.apply(ObservableStore.bluetoothCategory, "default_wearable", device.model.deviceType)
+        DeviceStore.shared.apply(ObservableStore.bluetoothCategory, "default_wearable", device.productName)
         DeviceStore.shared.apply(ObservableStore.bluetoothCategory, "device_name", device.name)
         DeviceStore.shared.apply(ObservableStore.bluetoothCategory, "device_address", device.identifier ?? "")
         DeviceStore.shared.apply(ObservableStore.bluetoothCategory, "project_name", device.projectName ?? "")
@@ -503,12 +530,23 @@ public final class MentraBluetoothSDK {
     }
 
     public func startScan(model: DeviceModel) throws {
+        try startScan(productModel: model.deviceType)
+    }
+
+    /// `productModel` is the product the person picked, including Mentra Live 2. The Bluetooth
+    /// implementation is still Mentra Live; collapsing the string here would store Live 1.
+    public func startScan(productModel: String) throws {
+        if productModel == DeviceTypes.UNSUPPORTED {
+            Bridge.log("SDK: not scanning for an unsupported Mentra product")
+            return
+        }
+        let model = DeviceModel.fromDeviceType(productModel)
         if model != .simulated {
             try BluetoothAvailability.shared.requirePoweredOn(operation: "scan for glasses")
         }
         discoveredDeviceNames.removeAll()
         DeviceStore.shared.apply(ObservableStore.bluetoothCategory, "searching", true)
-        DeviceManager.shared.findCompatibleDevices(model.deviceType)
+        DeviceManager.shared.findCompatibleDevices(productModel)
     }
 
     public func stopScan() {
@@ -558,7 +596,12 @@ public final class MentraBluetoothSDK {
         do {
             emitScanResults([], forSession: id)
             try startScan(model: model)
-            emitScanResults(bluetoothStatus.searchResults.filter { $0.model == model }, forSession: id)
+            emitScanResults(
+                bluetoothStatus.searchResults.filter {
+                    $0.model == model || ($0.model == .unsupported && model == .mentraLive)
+                },
+                forSession: id
+            )
             activeSession.timeoutTask = Task { [weak self] in
                 let nanoseconds = UInt64(normalizedTimeout * 1_000_000_000)
                 try? await Task.sleep(nanoseconds: nanoseconds)
@@ -573,6 +616,12 @@ public final class MentraBluetoothSDK {
     }
 
     public func connect(to device: Device, options: ConnectOptions = ConnectOptions()) throws {
+        if device.model == .unsupported {
+            throw BluetoothSdkError(
+                code: "unsupported_mentra_product",
+                message: "This Mentra product needs a newer app."
+            )
+        }
         clearBluetoothRestoreIntent()
         if device.model != .simulated {
             try BluetoothAvailability.shared.requirePoweredOn(operation: "connect to glasses")
@@ -580,7 +629,7 @@ public final class MentraBluetoothSDK {
         let isController = ControllerTypes.ALL.contains(device.model.deviceType)
         if !isController {
             requiresAncsForBluetoothRestore = options.requiresAncs
-            MentraLive.enableTransportBridging = options.enableTransportBridging
+            MentraLiveBase.enableTransportBridging = options.enableTransportBridging
         }
         if options.cancelExistingConnectionAttempt {
             if isController {
@@ -590,7 +639,7 @@ public final class MentraBluetoothSDK {
             }
         }
         if !isController {
-            MentraLive.clearStaleIosBondPrompt()
+            MentraLiveBase.clearStaleIosBondPrompt()
         }
         if options.saveAsDefault && !isController {
             setDefaultDevice(device)
@@ -603,14 +652,14 @@ public final class MentraBluetoothSDK {
                 device.securePairingCapable ?? ""
             )
         }
-        DeviceStore.shared.apply(ObservableStore.bluetoothCategory, "pending_wearable", device.model.deviceType)
+        DeviceStore.shared.apply(ObservableStore.bluetoothCategory, "pending_wearable", device.productName)
         DeviceManager.shared.connectByName(device.name, requiresAncs: options.requiresAncs)
     }
 
     public func connectDefault(options: ConnectOptions = ConnectOptions()) throws {
         clearBluetoothRestoreIntent()
         requiresAncsForBluetoothRestore = options.requiresAncs
-        MentraLive.enableTransportBridging = options.enableTransportBridging
+        MentraLiveBase.enableTransportBridging = options.enableTransportBridging
         guard let device = currentDefaultDevice() else {
             throw BluetoothSdkError(
                 code: "default_device_missing",
@@ -653,6 +702,14 @@ public final class MentraBluetoothSDK {
         analytics.noteDisconnectRequested(BluetoothSdkAnalyticsTracker.disconnectForget)
         clearBluetoothRestoreIntent()
         DeviceManager.shared.forget()
+    }
+
+    /// Mentra Live 2: the glasses forget every phone, this one included, and this phone forgets them: the
+    /// pairing state they were flashed with. Only their owner, connected, may ask.
+    public func forgetAllPhones() async throws -> ForgetAllPhonesResult {
+        analytics.noteDisconnectRequested(BluetoothSdkAnalyticsTracker.disconnectForget)
+        clearBluetoothRestoreIntent()
+        return try await DeviceManager.shared.forgetAllPhones()
     }
 
     /// Unpair the glasses: disconnect, forget the default device and, on Mentra Live, remove the phone's Bluetooth bond.
@@ -748,6 +805,9 @@ public final class MentraBluetoothSDK {
     /// Enable or disable persistent, unauthenticated HTTP gallery access on the glasses' Wi-Fi.
     /// Defaults off and survives glasses restarts. Only enable on a trusted network.
     /// The ack reports the saved `enabled` state and current `listening`/`url` separately.
+    ///
+    /// Undocumented on purpose: kept only for the factory clients that already pull their photos
+    /// over the site Wi-Fi. Use `gallery` instead.
     public func setGalleryServerEnabled(_ enabled: Bool) async throws -> SettingsAckEvent {
         try await performSettingsCommand(
             setting: "gallery_server",
@@ -805,10 +865,85 @@ public final class MentraBluetoothSDK {
         DeviceStore.shared.apply(ObservableStore.bluetoothCategory, "loudness_gate_enabled", enabled)
     }
 
-    /// Mentra Live only. Power the glasses off after 20 minutes unworn. Off by default; the SDK
+    /// Mentra Live only. Wear detection: a sound on put-on, no taps or swipes while unworn, media
+    /// paused on removal and resumed on put-on, calls moved to the phone. On by default; the SDK
     /// resends its value on every connection and forgets it when the app restarts.
-    public func setAutoPowerOffEnabled(_ enabled: Bool) async throws {
-        DeviceStore.shared.apply(ObservableStore.bluetoothCategory, "auto_power_off_enabled", enabled)
+    public func setWearDetectionEnabled(_ enabled: Bool) async throws {
+        DeviceStore.shared.apply(ObservableStore.bluetoothCategory, "wear_detection_enabled", enabled)
+    }
+
+    /// Mentra Live only. Power the glasses off once they've been unworn for the unworn power-off
+    /// timeout (20 minutes unless `setUnwornPowerOffTimeout(_:)` changed it). Off by default; the
+    /// SDK resends its value on every connection and forgets it when the app restarts.
+    public func setUnwornPowerOffEnabled(_ enabled: Bool) async throws {
+        DeviceStore.shared.apply(ObservableStore.bluetoothCategory, "unworn_power_off_enabled", enabled)
+    }
+
+    /// Whether the glasses are worn, and when that last changed.
+    public func getWearStatus() -> WearStatus {
+        WearStore.status()
+    }
+
+    /// The wear settings the SDK holds, the timeout the glasses reported, and what they support.
+    public func getWearSettings() -> WearSettings {
+        WearStore.settings()
+    }
+
+    /// Mentra Live and Mentra Live 2 with newer firmware (`WearSupport.unwornPowerOffTimeout`). How
+    /// long the glasses stay on unworn before the unworn power-off, in milliseconds, from one minute
+    /// (60_000) to one day (86_400_000). The glasses keep it, through reboots and other phones: it is
+    /// sent once and not again on connect. Returns the value the glasses confirm.
+    ///
+    /// Throws `BluetoothSdkError` `out_of_range` outside that range or when the glasses refuse the
+    /// value, `unsupported` when the connected glasses can't take it, `request_timeout` without a reply.
+    @discardableResult
+    public func setUnwornPowerOffTimeout(_ ms: Int) async throws -> Int {
+        guard ms >= WearStore.timeoutMinMs, ms <= WearStore.timeoutMaxMs else {
+            throw BluetoothSdkError(
+                code: "out_of_range",
+                message: "The unworn power-off timeout must be \(WearStore.timeoutMinMs)...\(WearStore.timeoutMaxMs) ms, not \(ms)."
+            )
+        }
+        guard glassesStatus.connected, let sgc = DeviceManager.shared.sgc, sgc.unwornPowerOffTimeoutSupported else {
+            throw BluetoothSdkError(
+                code: "unsupported",
+                message: "The connected glasses can't set the unworn power-off timeout (none connected, or older firmware)."
+            )
+        }
+        // Calls queue: each waits for the one before it to be answered, as on Android.
+        let previous = unwornPowerOffTimeoutQueue
+        let mine = Task<Int, Error> {
+            await previous?.value
+            return try await self.sendUnwornPowerOffTimeoutAndWait(ms, sgc: sgc)
+        }
+        unwornPowerOffTimeoutQueue = Task { _ = await mine.result }
+        return try await mine.value
+    }
+
+    private func sendUnwornPowerOffTimeoutAndWait(_ ms: Int, sgc: SGCManager) async throws -> Int {
+        let pending = PendingResponse<[String: Any]>(operation: "set the unworn power-off timeout", onTimeout: requestTimeoutReporter)
+        pendingUnwornPowerOffTimeoutMs = ms
+        pendingUnwornPowerOffTimeout = pending
+        defer {
+            if pendingUnwornPowerOffTimeout === pending { pendingUnwornPowerOffTimeout = nil }
+        }
+        sgc.sendUnwornPowerOffTimeout(ms)
+        let reply = try await pending.wait()
+        let confirmed = (reply["ms"] as? NSNumber)?.intValue ?? 0
+        if let code = reply["code"] as? String {
+            // No value came back: an older Mentra Live 2 BES that doesn't know the type, or no answer.
+            throw BluetoothSdkError(
+                code: code == "unknown_type" ? "unsupported" : code,
+                message: "The glasses didn't set the unworn power-off timeout (\(code))."
+            )
+        }
+        guard WearStore.flag(reply, "ok") == true else {
+            throw BluetoothSdkError(
+                code: "out_of_range",
+                message: "The glasses refused an unworn power-off timeout of \(ms) ms; they keep \(confirmed) ms."
+            )
+        }
+        return confirmed
     }
 
     @available(*, deprecated, message: "Sticky action-button photo presets are deprecated. Prefer per-request uploadPhoto(...) options (e.g. mode .text for text sensor size/crop, or explicit per-shot fields). This method still works but will be removed in a future release.")
@@ -930,25 +1065,6 @@ public final class MentraBluetoothSDK {
         return result
     }
 
-    /// Compatibility path for ASG clients that support only the older one-way FOV command.
-    public func setLegacyCameraFov(_ fov: CameraFov) throws -> CameraFovResult {
-        try DeviceManager.shared.sendLegacyCameraFovSetting(
-            fov: fov.fov,
-            roiPosition: fov.roiPosition.rawValue
-        )
-        return CameraFovResult(
-            requestId: "legacy",
-            fov: fov.fov,
-            roiPosition: fov.roiPosition,
-            timestamp: Int(Date().timeIntervalSince1970 * 1000)
-        )
-    }
-
-    /// Restores the persistent base FOV without requiring a settings acknowledgement.
-    public func restoreLegacyCameraFov() throws {
-        try DeviceManager.shared.restoreLegacyCameraFovSetting()
-    }
-
     public func setCameraFovOverride(
         leaseId: String,
         fov: CameraFov,
@@ -1030,6 +1146,21 @@ public final class MentraBluetoothSDK {
 
     public func setPreferredMic(_ preferredMic: MicPreference) {
         DeviceStore.shared.apply(ObservableStore.bluetoothCategory, "preferred_mic", preferredMic.rawValue)
+    }
+
+    /// Lock microphone selection to one source until it is released with `nil`.
+    ///
+    /// Distinct from `setPreferredMic`: a preference is a ranking the SDK may fall through, while a
+    /// pin forbids the fallback and reports `mic_health` with `reason: "pinned-source-unavailable"`
+    /// instead. It exists for consumers that told a remote party which microphone they are
+    /// hearing, such as an ACS call, where quietly substituting the phone microphone is worse than
+    /// no audio at all. Only `"glasses"` is supported; anything else throws.
+    public func setMicSourcePin(_ source: String?) throws {
+        do {
+            try DeviceManager.shared.setMicSourcePin(source)
+        } catch let error as MicSourcePin.UnsupportedSource {
+            throw BluetoothSdkError(code: "unsupported_mic_source_pin", message: error.localizedDescription)
+        }
     }
 
     public func setOwnAppAudioPlaying(_ playing: Bool) {
@@ -1717,17 +1848,17 @@ public final class MentraBluetoothSDK {
         }
     }
 
-    /// Select the HTTP(S) manifest used by subsequent OTA checks and installs.
+    /// Select the HTTP(S) OTA index (or Mentra Live manifest) used by subsequent OTA checks and installs.
     public func setOtaVersionUrl(_ otaVersionUrl: String) throws {
         configuredOtaVersionUrl = try OtaManifestChecker.normalizeHttpUrl(otaVersionUrl)
     }
 
-    /// Return the configured OTA manifest, or this SDK release's default manifest.
+    /// Return the configured OTA index or manifest, or this SDK release's default OTA index.
     public func getOtaVersionUrl() throws -> String {
         try configuredOtaVersionUrl ?? OtaManifestDefaults.defaultOtaVersionUrl()
     }
 
-    /// Fetch the configured OTA manifest and return whether any ASG/BES/MTK update is available.
+    /// Resolve the configured OTA index to Mentra Live's manifest and return whether any ASG/BES/MTK update is available.
     public func checkForOtaUpdate() async throws -> Bool {
         let status = await getFreshGlassesStatus()
         guard status.connected else {
@@ -1754,8 +1885,9 @@ public final class MentraBluetoothSDK {
             )
         }
 
-        let manifestUrl = try resolveOtaVersionUrl(status: status)
-        let manifest = try await OtaManifestChecker.fetch(manifestUrl)
+        guard let manifest = try await OtaManifestChecker.resolve(resolveOtaVersionUrl(status: status))?.manifest else {
+            return false
+        }
         let otaStatus = try await waitForOtaManifestStatus(status, manifest: manifest)
         return try OtaManifestChecker.hasUpdate(
             currentBuildNumber: otaStatus.buildNumber,
@@ -1810,8 +1942,11 @@ public final class MentraBluetoothSDK {
     /// Start the OTA flow after your app has presented the available update to the user.
     public func startOtaUpdate() async throws -> OtaStartAckEvent {
         let status = await getFreshGlassesStatus()
-        let otaVersionUrl = try resolveOtaVersionUrl(status: status)
-        return try await startOtaUpdate(otaVersionUrl: otaVersionUrl)
+        let pin = try resolveOtaVersionUrl(status: status)
+        guard let resolved = try await OtaManifestChecker.resolve(pin) else {
+            throw BluetoothSdkError(code: "no_ota_manifest", message: "OTA manifest \(pin) has no Mentra Live firmware.")
+        }
+        return try await startOtaUpdate(otaVersionUrl: resolved.url)
     }
 
     private func startOtaCommand(otaVersionUrl: String) async throws -> OtaStartAckEvent {
@@ -1931,7 +2066,7 @@ public final class MentraBluetoothSDK {
         if isLegacyAsgOtaStartBuild(status.buildNumber) {
             return OtaManifestDefaults.legacyProdOtaVersionUrl
         }
-        // SDK consumers are pinned to the manifest built for their SDK version.
+        // SDK consumers are pinned to the OTA index built for their SDK version.
         // A future glasses-advertised URL should not silently change that pairing.
         if let configuredOtaVersionUrl {
             return configuredOtaVersionUrl
@@ -1972,6 +2107,7 @@ public final class MentraBluetoothSDK {
 
     public func invalidate() {
         resetWifiProtocolSession(sessionId: "", code: "sdk_closed")
+        if startedGlassesWifi { glassesWifi.close() }
         if let bluetoothAvailabilityListenerId {
             BluetoothAvailability.shared.removeStateListener(bluetoothAvailabilityListenerId)
             self.bluetoothAvailabilityListenerId = nil
@@ -2654,7 +2790,20 @@ public final class MentraBluetoothSDK {
         return result
     }
 
+    /// Tell the delegate of a change of the wear status or settings, once per change.
+    private func dispatchWearChanges() {
+        let status = WearStore.status()
+        let settings = WearStore.settings()
+        let statusChanged = WearStore.isNewState(lastWearStatus, status)
+        let settingsChanged = lastWearSettings != settings
+        lastWearStatus = status
+        lastWearSettings = settings
+        if statusChanged { delegate?.mentraBluetoothSDK(self, didReceive: .wearState(status)) }
+        if settingsChanged { delegate?.mentraBluetoothSDK(self, didReceive: .wearSettings(settings)) }
+    }
+
     private func dispatchStoreUpdate(_ category: String, _ changes: [String: Any]) {
+        dispatchWearChanges()
         switch ObservableStore.normalizeCategory(category) {
         case "glasses":
             if changes["connected"] as? Bool == false {
@@ -2668,6 +2817,7 @@ public final class MentraBluetoothSDK {
             let phoneBluetoothOff = BluetoothAvailability.shared.isPoweredOff
             analytics.observeGlassesStatus(glassesStatus) { phoneBluetoothOff }
             let nextState = state
+            if startedGlassesWifi { glassesWifi.onGlassesChanged(nextState.glasses) }
             delegate?.mentraBluetoothSDK(self, didUpdate: nextState)
             delegate?.mentraBluetoothSDK(self, didUpdateGlasses: nextState.glasses)
         case ObservableStore.bluetoothCategory:
@@ -2713,7 +2863,8 @@ public final class MentraBluetoothSDK {
             model: DeviceModel.fromDeviceType(model),
             name: name,
             identifier: identifier,
-            projectName: projectName
+            projectName: projectName,
+            productName: model
         )
     }
 
@@ -2785,6 +2936,16 @@ public final class MentraBluetoothSDK {
         request.pending.restartTimeout()
         logVersionInfoRequest(request, stage: "asked-restarted-glasses")
         DeviceManager.shared.requestVersionInfo(requestId: request.requestId)
+    }
+
+    /// The glasses refused the pending version request: its waiters fail now.
+    private func handleVersionInfoFailed(_ data: [String: Any]) {
+        guard let request = pendingVersionInfo, data["request_id"] as? String == request.requestId else { return }
+        pendingVersionInfo = nil
+        let reason = "\(data["code"] as? String ?? "") \(data["message"] as? String ?? "")".trimmingCharacters(in: .whitespaces)
+        request.pending.reject(
+            BluetoothSdkError(code: "version_info_failed", message: "The glasses refused the version request: \(reason)")
+        )
     }
 
     private func handleVersionInfoForRequest(_ data: [String: Any]) {
@@ -2876,6 +3037,7 @@ public final class MentraBluetoothSDK {
         case "hotspot_status_change":
             let event = HotspotStatusEvent(values: data)
             handleHotspotStatusForRequests(event)
+            if startedGlassesWifi { glassesWifi.onHotspotStatus(event) }
             delegate?.mentraBluetoothSDK(self, didReceive: .hotspotStatus(event))
         case "wifi_status_change":
             let event = WifiStatusEvent(values: data)
@@ -3021,10 +3183,20 @@ public final class MentraBluetoothSDK {
         case "bes_crash_reported_ack":
             // Request-scoped: consumed by the waiting sendBesCrashReported call, never a delegate event.
             besCrashReports.onAck(data)
+        case "unworn_power_off_timeout_result":
+            // Request-scoped: consumed by the waiting setUnwornPowerOffTimeout call; the value
+            // itself reaches the delegate as wear settings.
+            // A read (`cs_upto {}` on connect) answers ok with the value held, which can differ
+            // from the one being set: only an answer to the set settles it.
+            if WearStore.answersTimeoutSet(data, requestedMs: pendingUnwornPowerOffTimeoutMs) {
+                pendingUnwornPowerOffTimeout?.resolve(data)
+            }
         case "settings_ack":
             let event = SettingsAckEvent(values: data)
             handleSettingsAckForRequests(event)
             delegate?.mentraBluetoothSDK(self, didReceive: .settingsAck(event))
+        case "version_info_failed":
+            handleVersionInfoFailed(data)
         case "version_info":
             if let infoType = data["versionInfoType"] as? String, ["version_info_1", "version_info"].contains(infoType) {
                 applyWifiProtocolCapabilities(data)
