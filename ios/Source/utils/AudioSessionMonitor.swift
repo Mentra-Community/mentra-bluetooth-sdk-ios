@@ -138,19 +138,24 @@ class AudioSessionMonitor {
                 availableInputs: lastBluetoothProbe.inputs
             )
         }
-        // The category belongs to AudioSessionOwner, which sets it only for the probe and never
-        // while a mic records (the phone mic, or a Teams call's).
-        guard let probe = AudioSessionOwner.shared.withTemporaryConfiguration(
-            AudioSessionOwner.bluetoothProbe, { (session.currentRoute.outputs, session.availableInputs) }
-        ) else {
+        let savedCategory = session.category
+        let savedMode = session.mode
+        let savedOptions = session.categoryOptions
+        do {
+            try session.setCategory(
+                .playAndRecord, mode: .default, options: [.allowBluetooth, .allowBluetoothA2DP]
+            )
+        } catch {
             return BluetoothSessionSnapshot(
                 categoryLabel: session.category.rawValue,
                 outputs: session.currentRoute.outputs,
                 availableInputs: session.availableInputs
             )
         }
-        let (outputs, inputs) = probe
+        let outputs = session.currentRoute.outputs
+        let inputs = session.availableInputs
         lastBluetoothProbe = (Date(), outputs, inputs)
+        try? session.setCategory(savedCategory, mode: savedMode, options: savedOptions)
         return BluetoothSessionSnapshot(
             categoryLabel: "probed:\(AVAudioSession.Category.playAndRecord.rawValue)",
             outputs: outputs,

@@ -22,13 +22,10 @@ public final class GlassesHotspotNetwork {
     private var promptSince: TimeInterval?
     private var joinDeadline: TimeInterval = 0
     private let reapplyPolicy = HotspotReapplyPolicy()
-    private var associationWatch: HotspotAssociationWatch?
     private var cancelled = false
     private var joinReply: ((Result<String, Error>) -> Void)?
     private var leaveCompletion: HotspotLeaveCompletion?
     private var interfaceMonitors: [NWPathMonitor] = []
-    /// The last default internet path logged, so only its changes are.
-    private var loggedDefaultPath: String?
     /// Wi-Fi identity learned since this join started; replaced on every join and cleared on leave.
     private var wifiIdentity = HotspotWifiIdentity()
     private var localAccess: LocalNetworkAccessRequest?
@@ -159,7 +156,6 @@ public final class GlassesHotspotNetwork {
     /// The verified hotspot address while its own Wi-Fi interface still holds it; nil after
     /// loss, leave or an address change. Never falls back to another interface.
     public func verifiedAddress(completion: @escaping (String?) -> Void) {
-        if let local = LocalRtcSignaling.addresses?.local { completion(local); return }
         queue.async {
             guard let binding = self.binding, !self.cancelled, self.isBindingIntact(binding) else { completion(nil); return }
             if let association = self.macAssociation {
@@ -172,6 +168,50 @@ public final class GlassesHotspotNetwork {
                     }
                 }
             } else { completion(binding.address) }
+        }
+    }
+
+    public func info(completion: @escaping ([String: Any]) -> Void) {
+        queue.async {
+            var value: [String: Any] = ["available": self.localAddress != nil]
+            if let address = self.localAddress {
+                value["localIpv4"] = address
+                value["prefix"] = address.split(separator: ".").prefix(3).joined(separator: ".") + ".0/24"
+            }
+            completion(value)
+        }
+    }
+
+    public func probeGateway(completion: @escaping (Bool, String) -> Void) {
+        queue.async {
+            guard let address = self.localAddress else { completion(false, "No joined hotspot"); return }
+            let gateway = self.gatewayAddress ?? address.split(separator: ".").prefix(3).joined(separator: ".") + ".1"
+            let parameters = NWParameters.tcp
+            if ProcessInfo.processInfo.isiOSAppOnMac {
+                // The Mac route probe rejects the Wi-Fi type constraint on an otherwise
+                // usable hotspot route. Restrict this connection to the verified source IP.
+                parameters.requiredLocalEndpoint = .hostPort(host: NWEndpoint.Host(address), port: .any)
+            } else {
+                parameters.requiredInterfaceType = .wifi
+            }
+            let connection = NWConnection(host: NWEndpoint.Host(gateway), port: 8089, using: parameters)
+            var finished = false
+            let finish: (Bool, String) -> Void = { reachable, detail in
+                guard !finished else { return }
+                finished = true
+                connection.stateUpdateHandler = nil
+                connection.cancel()
+                completion(reachable, detail)
+            }
+            connection.stateUpdateHandler = { state in
+                switch state {
+                case .ready: finish(true, "\(gateway):8089")
+                case let .failed(error): finish(false, error.localizedDescription)
+                default: break
+                }
+            }
+            connection.start(queue: self.queue)
+            self.queue.asyncAfter(deadline: .now() + 3) { finish(false, "Gateway probe timed out") }
         }
     }
 
@@ -265,7 +305,7 @@ public final class GlassesHotspotNetwork {
         }
     }
 
-    private func applyConfiguration(ssid: String, passphrase: String, generation gen: Int, addressBudget: TimeInterval = 30) {
+    private func applyConfiguration(ssid: String, passphrase: String, generation gen: Int, remaining: Int = 60) {
         let config = NEHotspotConfiguration(ssid: ssid, passphrase: passphrase, isWEP: false)
         config.joinOnce = false
         applying = true
@@ -296,31 +336,28 @@ public final class GlassesHotspotNetwork {
                     }
                 }
                 Bridge.log("HOTSPOT_JOIN apply_accepted")
-                self.associationWatch = HotspotAssociationWatch(started: ProcessInfo.processInfo.systemUptime, budget: addressBudget)
-                self.waitForAddress(ssid: ssid, passphrase: passphrase, generation: gen)
+                self.waitForAddress(ssid: ssid, passphrase: passphrase, generation: gen, remaining: remaining, pollsSinceApply: 0)
             }
         }
     }
 
-    private func waitForAddress(ssid: String, passphrase: String, generation gen: Int) {
+    private func waitForAddress(ssid: String, passphrase: String, generation gen: Int, remaining: Int, pollsSinceApply: Int) {
         guard gen == generation, !cancelled else { return }
         NEHotspotNetwork.fetchCurrent { [weak self] network in
             self?.queue.async {
-                guard let self, gen == self.generation, !self.cancelled, let watch = self.associationWatch else { return }
-                let now = ProcessInfo.processInfo.systemUptime
+                guard let self, gen == self.generation, !self.cancelled else { return }
                 // The selection applies the BLE gateway's client check when one was reported.
                 if network?.ssid == ssid, let selected = self.selectBinding() {
-                    self.associationWatch = nil
                     self.bind(selected)
                     self.finishAssociation(address: selected.address, generation: gen)
-                } else if watch.shouldReapply(at: now, matches: network?.ssid == ssid, applies: self.applies, policy: self.reapplyPolicy) {
-                    // An accepted configuration can still miss the beacon. Never reapply just for slow DHCP.
-                    self.associationWatch = nil
-                    Bridge.log("HOTSPOT_JOIN reapply attempt=\(self.applies + 1)")
-                    self.applyConfiguration(ssid: ssid, passphrase: passphrase, generation: gen, addressBudget: watch.remaining(at: now))
-                } else if watch.remaining(at: now) > 0 {
-                    watch.wait(on: self.queue) { [weak self] in
-                        self?.waitForAddress(ssid: ssid, passphrase: passphrase, generation: gen)
+                } else if remaining > 0, network?.ssid != ssid,
+                          self.reapplyPolicy.shouldReapply(applies: self.applies, pollsSinceApply: pollsSinceApply) {
+                    // iOS reports the request applied even when its one scan missed the hotspot.
+                    Bridge.log("HOTSPOT_JOIN reapply after_polls=\(pollsSinceApply)")
+                    self.applyConfiguration(ssid: ssid, passphrase: passphrase, generation: gen, remaining: remaining)
+                } else if remaining > 0 {
+                    self.queue.asyncAfter(deadline: .now() + 0.5) {
+                        self.waitForAddress(ssid: ssid, passphrase: passphrase, generation: gen, remaining: remaining - 1, pollsSinceApply: pollsSinceApply + 1)
                     }
                 } else {
                     let association = network == nil ? "unavailable" : (network?.ssid == ssid ? "matched" : "different")
@@ -342,19 +379,12 @@ public final class GlassesHotspotNetwork {
         let monitors = [NWPathMonitor(requiredInterfaceType: .wifi), NWPathMonitor()]
         interfaceMonitors = monitors
         wifiIdentity = HotspotWifiIdentity()
-        loggedDefaultPath = nil
-        for (index, monitor) in monitors.enumerated() {
-            let isDefaultPath = index == 1
+        for monitor in monitors {
             monitor.pathUpdateHandler = { [weak self] path in
                 guard let self, gen == self.generation else { return }
-                // Which interface iOS gives the app's internet traffic while it is on this AP:
-                // cellular as intended, or the glasses' Wi-Fi, where it has no way out.
-                if isDefaultPath { self.logDefaultPath(path) }
                 self.wifiIdentity.observe(path.availableInterfaces.map {
                     HotspotInterfaceReport(name: $0.name, index: $0.index, isWifi: $0.type == .wifi)
                 })
-                // A path change is a hint, not proof. Re-read the SSID and verify the interface and DHCP address.
-                self.associationWatch?.wake()
                 // This AP intentionally has no internet. Loss of its default internet path is not
                 // loss of the local link; check the verified interface and address instead.
                 if let binding = self.binding, !self.cancelled, !self.isBindingIntact(binding) {
@@ -362,25 +392,6 @@ public final class GlassesHotspotNetwork {
                 }
             }
             monitor.start(queue: queue)
-        }
-    }
-
-    private func logDefaultPath(_ path: Network.NWPath) {
-        let interface = path.availableInterfaces.first.map { "\($0.name)(\(Self.typeName($0.type)))" } ?? "none"
-        let described = "status=\(path.status) interface=\(interface) wifi=\(path.usesInterfaceType(.wifi)) " +
-            "cellular=\(path.usesInterfaceType(.cellular))"
-        guard described != loggedDefaultPath else { return }
-        loggedDefaultPath = described
-        Bridge.log("HOTSPOT_PATH default \(described)")
-    }
-
-    private static func typeName(_ type: NWInterface.InterfaceType) -> String {
-        switch type {
-        case .wifi: "wifi"
-        case .cellular: "cellular"
-        case .wiredEthernet: "ethernet"
-        case .loopback: "loopback"
-        default: "other"
         }
     }
 
@@ -493,7 +504,6 @@ public final class GlassesHotspotNetwork {
         macCleanupContinuation = nil
         generation += 1
         macAuthorization?.cancel(); macAuthorization = nil
-        associationWatch = nil
         localAccess?.cancel(); localAccess = nil
         interfaceMonitors.forEach { $0.cancel() }
         interfaceMonitors = []
