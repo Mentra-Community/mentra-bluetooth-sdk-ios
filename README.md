@@ -17,7 +17,7 @@ For `Package.swift` consumers:
 ```swift
 .package(
   url: "https://github.com/Mentra-Community/mentra-bluetooth-sdk-ios.git",
-  from: "3.5.0-beta.2229"
+  from: "3.6.0-dev.2230"
 )
 ```
 
@@ -99,5 +99,7 @@ On iOS, to keep the BLE link alive while the app is backgrounded, enable Core Bl
 ## Scope
 
 Sandboxed macOS apps need the `com.apple.security.device.bluetooth` entitlement. Enable `com.apple.security.network.client` for uploads/OTA and `com.apple.security.device.audio-input` when capturing the Mac microphone. macOS does not use `UIBackgroundModes` or `AVAudioSession`; audio follows the Mac's selected output. ANCS notification relay is iOS-only.
+
+The phone mic's echo canceller is WebRTC's AEC3 (BSD-3-Clause) with parts of Abseil (Apache-2.0), in `ios/Packages/EchoCanceller` with their licenses.
 
 This Swift package contains the core Apple-platform Bluetooth SDK. It intentionally excludes optional MentraOS-internal code paths for local STT, offline TTS, Nex/SwiftProtobuf, Vuzix/Ultralite, and tar.bz2 extraction.
