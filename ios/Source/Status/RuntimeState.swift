@@ -131,8 +131,7 @@ public enum GlassesRuntimeState: CustomStringConvertible {
         signal: SignalState,
         voiceActivityDetectionEnabled: Bool,
         wifi: WifiStatus,
-        heat: GlassesHeat,
-        wearState: WearState
+        heat: GlassesHeat
     )
 
     init(status: GlassesStatus) {
@@ -166,8 +165,7 @@ public enum GlassesRuntimeState: CustomStringConvertible {
             ),
             voiceActivityDetectionEnabled: status.voiceActivityDetectionEnabled,
             wifi: status.wifi,
-            heat: status.heat,
-            wearState: status.wearState
+            heat: status.heat
         )
     }
 
@@ -182,7 +180,7 @@ public enum GlassesRuntimeState: CustomStringConvertible {
         switch self {
         case let .disconnected(connection):
             connection
-        case let .connected(_, connection, _, _, _, _, _, _, _, _, _):
+        case let .connected(_, connection, _, _, _, _, _, _, _, _):
             connection
         }
     }
@@ -191,71 +189,63 @@ public enum GlassesRuntimeState: CustomStringConvertible {
         switch self {
         case .disconnected:
             false
-        case let .connected(_, _, _, _, _, ready, _, _, _, _, _):
+        case let .connected(_, _, _, _, _, ready, _, _, _, _):
             ready
         }
     }
 
     public var battery: GlassesBatteryState? {
-        guard case let .connected(battery, _, _, _, _, _, _, _, _, _, _) = self else {
+        guard case let .connected(battery, _, _, _, _, _, _, _, _, _) = self else {
             return nil
         }
         return battery
     }
 
     public var device: ConnectedGlassesInfo? {
-        guard case let .connected(_, _, device, _, _, _, _, _, _, _, _) = self else {
+        guard case let .connected(_, _, device, _, _, _, _, _, _, _) = self else {
             return nil
         }
         return device
     }
 
     public var firmware: FirmwareInfo? {
-        guard case let .connected(_, _, _, firmware, _, _, _, _, _, _, _) = self else {
+        guard case let .connected(_, _, _, firmware, _, _, _, _, _, _) = self else {
             return nil
         }
         return firmware
     }
 
     public var hotspot: HotspotStatus? {
-        guard case let .connected(_, _, _, _, hotspot, _, _, _, _, _, _) = self else {
+        guard case let .connected(_, _, _, _, hotspot, _, _, _, _, _) = self else {
             return nil
         }
         return hotspot
     }
 
     public var signal: SignalState? {
-        guard case let .connected(_, _, _, _, _, _, signal, _, _, _, _) = self else {
+        guard case let .connected(_, _, _, _, _, _, signal, _, _, _) = self else {
             return nil
         }
         return signal
     }
 
     public var voiceActivityDetectionEnabled: Bool {
-        guard case let .connected(_, _, _, _, _, _, _, voiceActivityDetectionEnabled, _, _, _) = self else {
+        guard case let .connected(_, _, _, _, _, _, _, voiceActivityDetectionEnabled, _, _) = self else {
             return false
         }
         return voiceActivityDetectionEnabled
     }
 
     public var wifi: WifiStatus? {
-        guard case let .connected(_, _, _, _, _, _, _, _, wifi, _, _) = self else {
+        guard case let .connected(_, _, _, _, _, _, _, _, wifi, _) = self else {
             return nil
         }
         return wifi
     }
 
-    /// `.unknown` while disconnected.
-    public var wearState: WearState {
-        guard case let .connected(_, _, _, _, _, _, _, _, _, _, wearState) = self else {
-            return .unknown
-        }
-        return wearState
-    }
-
     /// `.ok` while disconnected.
     public var heat: GlassesHeat {
-        guard case let .connected(_, _, _, _, _, _, _, _, _, heat, _) = self else {
+        guard case let .connected(_, _, _, _, _, _, _, _, _, heat) = self else {
             return .ok
         }
         return heat
@@ -265,7 +255,7 @@ public enum GlassesRuntimeState: CustomStringConvertible {
         switch self {
         case let .disconnected(connection):
             "GlassesRuntimeState(\(connection.rawValue))"
-        case let .connected(_, _, device, _, _, ready, _, _, _, _, _):
+        case let .connected(_, _, device, _, _, ready, _, _, _, _):
             "GlassesRuntimeState(connected: \(device), ready: \(ready))"
         }
     }
