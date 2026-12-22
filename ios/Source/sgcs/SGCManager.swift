@@ -57,7 +57,6 @@ protocol SGCManager {
     // MARK: - Audio Control
 
     func setMicEnabled(_ enabled: Bool)
-    var isMicSuspendedForAudio: Bool { get }
     func sortMicRanking(list: [String]) -> [String]
 
     // MARK: - Messaging
@@ -236,9 +235,9 @@ protocol SGCManager {
 
     func sendLoudnessGateSetting()
 
-    // MARK: - Auto power-off when unworn
+    // MARK: - Wear detection and the unworn power-off
 
-    func sendAutoPowerOffSetting()
+    func sendWearSettings()
 
     // MARK: - Mic tuning (super-mode only)
 
@@ -253,6 +252,10 @@ protocol SGCManager {
     // the extension is statically dispatched through that reference, so the
     // no-op below would win over MentraLive's implementation.
     func queryWearState()
+    /// The glasses take and keep the unworn power-off timeout (`sendUnwornPowerOffTimeout`).
+    var unwornPowerOffTimeoutSupported: Bool { get }
+    /// Send the unworn power-off timeout in milliseconds; the glasses answer with the value they keep.
+    func sendUnwornPowerOffTimeout(_ ms: Int)
     func setWearReporting(_ enabled: Bool)
     func setWearTuning(intervalMs: Int, count: Int, majority: Int)
     func requestWearTuning()
@@ -295,10 +298,6 @@ extension SGCManager {
 
     var sceneHandoffRequiresClear: Bool {
         true
-    }
-
-    var isMicSuspendedForAudio: Bool {
-        false
     }
 
     var publishesAudioSetup: Bool {
@@ -486,9 +485,9 @@ extension SGCManager {
 
     func sendLoudnessGateSetting() {}
 
-    // MARK: - Auto power-off (default no-op — Mentra Live supports this)
+    // MARK: - Wear detection and the unworn power-off (default no-op — Mentra Live supports this)
 
-    func sendAutoPowerOffSetting() {}
+    func sendWearSettings() {}
 
     // MARK: - Mic tuning (default no-op — Mentra Live supports this)
 
@@ -499,6 +498,8 @@ extension SGCManager {
     // MARK: - Wear detection (default no-op — Mentra Live supports this)
 
     func queryWearState() {}
+    var unwornPowerOffTimeoutSupported: Bool { false }
+    func sendUnwornPowerOffTimeout(_: Int) {}
     func setWearReporting(_: Bool) {}
     func setWearTuning(intervalMs _: Int, count _: Int, majority _: Int) {}
     func requestWearTuning() {}
