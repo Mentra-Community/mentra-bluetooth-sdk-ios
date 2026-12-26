@@ -72,12 +72,12 @@ protocol SGCManager {
     func replayStreamControlReady()
     func startVideoRecording(requestId: String, save: Bool, sound: Bool)
     func queryVideoRecordingStatus(requestId: String)
-    /// Start video recording with optional per-recording resolution/fps. A width,
-    /// height, or fps of 0 means "use the device's saved button-video default".
+    /// Start video recording with optional per-recording resolution/fps. A nil width,
+    /// height, or fps means "use the device's saved button-video default".
     /// Defaulted in an extension to delegate to the basic recording path; devices
     /// that support custom settings (e.g. Mentra Live) override this.
     func startVideoRecording(
-        requestId: String, save: Bool, sound: Bool, width: Int, height: Int, fps: Int,
+        requestId: String, save: Bool, sound: Bool, width: Int?, height: Int?, fps: Int?,
         maxRecordingTimeMinutes: Int
     )
     func stopVideoRecording(requestId: String)
@@ -230,6 +230,13 @@ protocol SGCManager {
     // MARK: - Voice Activity Detection
 
     func sendVoiceActivityDetectionSetting()
+    /// The glasses take a Voice Activity Detection strictness (`sendVoiceActivityDetectionStrictness`).
+    var voiceActivityDetectionStrictnessSupported: Bool { get }
+    func sendVoiceActivityDetectionStrictness()
+
+    /// Ask the glasses for a `MicPickupMode` value. `onResult` gets the mode they confirm, or nil and
+    /// an error code: `unsupported` when the glasses or their firmware don't have the modes.
+    func sendMicPickupMode(_ mode: String, onResult: @escaping (_ confirmed: String?, _ code: String?) -> Void)
 
     // MARK: - Loudness / Barrier Gate
 
@@ -415,8 +422,8 @@ extension SGCManager {
     // MARK: - Video recording (default: ignore custom settings, use saved defaults)
 
     func startVideoRecording(
-        requestId: String, save: Bool, sound: Bool, width _: Int, height _: Int,
-        fps _: Int, maxRecordingTimeMinutes _: Int
+        requestId: String, save: Bool, sound: Bool, width _: Int?, height _: Int?,
+        fps _: Int?, maxRecordingTimeMinutes _: Int
     ) {
         startVideoRecording(requestId: requestId, save: save, sound: sound)
     }
@@ -480,6 +487,11 @@ extension SGCManager {
     // MARK: - Voice Activity Detection (default no-op — Mentra Live supports this)
 
     func sendVoiceActivityDetectionSetting() {}
+    var voiceActivityDetectionStrictnessSupported: Bool { false }
+    func sendVoiceActivityDetectionStrictness() {}
+    func sendMicPickupMode(_: String, onResult: @escaping (_ confirmed: String?, _ code: String?) -> Void) {
+        onResult(nil, "unsupported")
+    }
 
     // MARK: - Loudness / Barrier Gate (default no-op — Mentra Live supports this)
 

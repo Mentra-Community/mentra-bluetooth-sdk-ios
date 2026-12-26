@@ -10,6 +10,7 @@ enum BluetoothSdkDefaults {
 
     static let voiceActivityDetectionEnabled = false
     static let loudnessGateEnabled = true
+    static let voiceActivityDetectionStrictness = VoiceActivityDetectionStrictness.medium
 
     /// Must match the Mentra App defaults (wear detection on, the 20-minute
     /// unworn power-off off). We re-push every Bluetooth setting on connect, so
@@ -17,7 +18,7 @@ enum BluetoothSdkDefaults {
     static let wearDetectionEnabled = true
     static let unwornPowerOffEnabled = false
     private static let infoSdkVersionKey = "MentraBluetoothSdkVersion"
-    private static let swiftPackageSdkVersion = "3.6.0-dev.2279"
+    private static let swiftPackageSdkVersion = "3.6.0-dev.2289"
     private static let swiftPackageSdkVersionPlaceholder = "__MENTRA" + "_BLUETOOTH_SDK_VERSION__"
 
     private static func normalizedSdkVersion(_ value: String?) -> String? {
